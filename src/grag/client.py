@@ -27,12 +27,14 @@ _ROUTES = {
     "cypher_query": ("POST", "/api/query"),
     "ingest": ("POST", "/api/ingest"),
     "ingest_code": ("POST", "/api/ingest/code"),
+    "list_memories": ("POST", "/api/memories"),
 }
 
 
 class GraphClient:
-    def __init__(self, config: GragConfig):
+    def __init__(self, config: GragConfig, *, timeout: float = 120):
         self.config = config
+        self.timeout = timeout
         self.service: GragService | None = None
         self.http: httpx2.Client | None = None
         self.origin: str | None = None
@@ -80,7 +82,7 @@ class GraphClient:
             self.http = httpx2.Client(
                 base_url=self.origin,
                 headers=self.headers,
-                timeout=120,
+                timeout=self.timeout,
                 trust_env=bool(self.config.server_url),
                 follow_redirects=False,
             )
