@@ -1,0 +1,289 @@
+"""Push briefs (prototype): saved memory delivered to an agent without tool calls.
+
+Deterministic Markdown views of memory records, in two delivery layers:
+
+* universal: ``grag brief sync`` writes an index and one file per record. Any
+  harness's rules file can point at the index; the agent opens files with its own
+  file tools, so no MCP schema, tool search or skill load sits on the read path.
+* hook: ``grag brief hook claude`` injects the index at session start and the
+  records a prompt selects, with cited-file freshness computed at that moment.
+
+A file written at sync time cannot know about later edits, so static briefs say
+when freshness was checked; only a hook reports it live. Hooks fail open: any
+error, timeout or lock conflict produces no output and exit status 0.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import re
+import sys
+import tempfile
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+from grag.client import GraphClient
+from grag.config import GragConfig
+from grag.core.source_anchors import changed_sources
+from grag.core.types import ContextRequest, QueryRequest, SearchRequest, split_node_id
+from grag.memory_view import MemoryListRequest
+
+MEMORY_LABELS = ("Decision", "Insight", "Task", "Question")
+HOOK_CHAR_LIMIT = 9_000  # Claude Code moves hook context over 10,000 characters to a file
+INDEX_LIMIT = 30
+
+# Frozen with the protocol (audits/2026-09-23-push-brief-protocol.md) before scoring.
+TOP_K = 3
+MIN_DISTINCT_STEMS = 2
+MAX_RECORDS = 2
+_STOPWORDS = frozenset({
+    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are",
+    "as", "at", "be", "because", "been", "before", "being", "below", "between", "both", "but",
+    "by", "can", "could", "did", "do", "does", "doing", "down", "during", "each", "few", "for",
+    "from", "further", "had", "has", "have", "having", "he", "her", "here", "hers", "herself",
+    "him", "himself", "his", "how", "i", "if", "in", "into", "is", "it", "its", "itself", "just",
+    "me", "more", "most", "my", "myself", "no", "nor", "not", "now", "of", "off", "on", "once",
+    "only", "or", "other", "our", "ours", "ourselves", "out", "over", "own", "same", "she",
+    "should", "so", "some", "such", "than", "that", "the", "their", "theirs", "them", "themselves",
+    "then", "there", "these", "they", "this", "those", "through", "to", "too", "under", "until",
+    "up", "very", "was", "we", "were", "what", "when", "where", "which", "while", "who", "whom",
+    "why", "will", "with", "would", "you", "your", "yours", "yourself", "yourselves",
+})
+_WORDS = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _words(text: str) -> list[str]:
+    return [w for w in _WORDS.findall(unicodedata.normalize("NFKC", text).casefold()) if w not in _STOPWORDS]
+
+
+def _literal(value: str) -> str:
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _stems(client: GraphClient, words: set[str]) -> dict[str, str]:
+    """Snowball stems from the owner, matching grag's FTS stemmer."""
+    if not words:
+        return {}
+    terms = ", ".join(_literal(w) for w in sorted(words))
+    rows = client.call("cypher_query", QueryRequest(
+        cypher=f"UNWIND [{terms}] AS term RETURN term, stem(term, 'english')", limit=len(words)))["rows"]
+    return dict(rows)
+
+
+def _about(props: dict[str, Any]) -> str:
+    return " ".join(str(props.get(p) or "") for p in ("title", "scope"))
+
+
+def select(client: GraphClient, prompt: str, labels: tuple[str, ...] = MEMORY_LABELS) -> tuple[list[dict], list[dict]]:
+    """Records a prompt selects under the frozen gate, plus per-candidate diagnostics.
+
+    Candidates are the top search hits among memory labels. A candidate qualifies
+    when enough prompt stems appear in its title/scope and in no other candidate's.
+    """
+    reply = client.call("search_knowledge", SearchRequest(query=prompt, labels=list(labels), hops=0, top_k=TOP_K))
+    seeds = [s["node"] for s in reply.get("seeds", [])][:TOP_K]
+    if not seeds:
+        return [], []
+    prompt_words = set(_words(prompt))
+    about_words = [set(_words(_about(node["properties"]))) for node in seeds]
+    stems = _stems(client, prompt_words.union(*about_words))
+    prompt_stems = {stems[w] for w in prompt_words}
+    about_stems = [{stems[w] for w in words} for words in about_words]
+    chosen: list[dict] = []
+    diagnostics: list[dict] = []
+    for i, node in enumerate(seeds):
+        others = set().union(*(s for j, s in enumerate(about_stems) if j != i))
+        distinct = sorted((about_stems[i] - others) & prompt_stems)
+        diagnostics.append({"id": node["id"], "rank": i + 1, "distinct": distinct})
+        if len(distinct) >= MIN_DISTINCT_STEMS and len(chosen) < MAX_RECORDS:
+            chosen.append(node)
+    return chosen, diagnostics
+
+
+def _anchors(client: GraphClient, ids: list[str]) -> dict[str, Any]:
+    """Stored cited-file anchors per node ID (hidden from ordinary reads)."""
+    found: dict[str, Any] = {}
+    by_label: dict[str, list[str]] = {}
+    for node_id in ids:
+        label, key = split_node_id(node_id)
+        by_label.setdefault(label, []).append(key)
+    for label, keys in by_label.items():
+        listed = ", ".join(_literal(k) for k in keys)
+        try:
+            rows = client.call("cypher_query", QueryRequest(
+                cypher=f"MATCH (n:{label}) WHERE n.id IN [{listed}] RETURN n.id, n._source_files", limit=len(keys)))["rows"]
+        except Exception:  # noqa: BLE001, S112 - untracked tables have no anchor column
+            continue
+        found.update((f"{label}:{key}", encoded) for key, encoded in rows)
+    return found
+
+
+def _freshness(encoded: Any, *, live: bool, checked_at: str) -> str:
+    try:
+        count = len(json.loads(encoded)) if isinstance(encoded, str) else 0
+    except ValueError:
+        count = 0
+    if not count:
+        return "Freshness: no cited file is anchored; check sources before relying on details."
+    changed = changed_sources(encoded)
+    when = "checked now" if live else f"checked {checked_at}; later edits are not reflected"
+    state = (f"changed since saved: {', '.join(f'`{c}`' for c in changed)}; recheck before relying on them"
+             if changed else f"none of {count} cited files changed since saved")
+    return f"Freshness ({when}; only cited files are checked): {state}."
+
+
+def render_record(node: dict, encoded: Any, *, live: bool, checked_at: str) -> str:
+    props = node["properties"]
+    head = [f"`{node['id']}`"]
+    if props.get("_revision"):
+        head.append(f"revision `{props['_revision']}`")
+    head.extend(f"{name}: {props[name]}" for name in ("status", "scope") if props.get(name))
+    lines = [f"## {props.get('title') or node['id']}", " · ".join(head), ""]
+    body = props.get("body") or props.get("text") or props.get("summary")
+    if body:
+        lines += [str(body).strip(), ""]
+    if props.get("_source"):
+        lines.append(f"Source: {props['_source']}")
+    lines.append(_freshness(encoded, live=live, checked_at=checked_at))
+    return "\n".join(lines) + "\n"
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+
+
+def prompt_brief(client: GraphClient, prompt: str, *, seen: dict[str, str] | None = None) -> tuple[str, dict[str, str]]:
+    """Live Markdown for the records a prompt selects, skipping ones already shown."""
+    chosen, _ = select(client, prompt)
+    if seen is not None:
+        chosen = [n for n in chosen if seen.get(n["id"]) != n["properties"].get("_revision")]
+    if not chosen:
+        return "", {}
+    anchors = _anchors(client, [n["id"] for n in chosen])
+    checked = _now()
+    parts = [("Saved project memory matching this request (grag). Correct a record with upsert_nodes "
+              "and its revision as expected_revision.\n")]
+    shown: dict[str, str] = {}
+    for node in chosen:
+        text = render_record(node, anchors.get(node["id"]), live=True, checked_at=checked)
+        if sum(map(len, parts)) + len(text) > HOOK_CHAR_LIMIT:
+            break
+        parts.append(text)
+        shown[node["id"]] = node["properties"].get("_revision") or ""
+    return ("\n".join(parts) if shown else ""), shown
+
+
+def _index_items(client: GraphClient) -> list[dict]:
+    items = client.call("list_memories", MemoryListRequest(view="recent", limit=INDEX_LIMIT))["items"]
+    return [i for i in items if i["label"] in MEMORY_LABELS]
+
+
+def render_index(items: list[dict], *, link: bool) -> str:
+    lines = ["# Saved project memory (grag)", ""]
+    for item in items:
+        status = f" [{item['status']}]" if item.get("status") else ""
+        name = f"[{item['id']}]({_file_name(item['id'])})" if link else f"`{item['id']}`"
+        lines.append(f"- {name}{status}: {item['title']}")
+    if not items:
+        lines.append("No saved memory records yet.")
+    return "\n".join(lines) + "\n"
+
+
+def session_brief(client: GraphClient) -> str:
+    items = _index_items(client)
+    if not items:
+        return ""
+    return (render_index(items, link=False)
+            + "\nRelevant records are added to prompts automatically; the full list is in .grag/brief/INDEX.md.\n")
+
+
+def _file_name(node_id: str) -> str:
+    label, key = split_node_id(node_id)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", key).strip("-") or "record"
+    digest = hashlib.sha256(node_id.encode()).hexdigest()[:8]
+    return f"{label}/{safe}-{digest}.md"
+
+
+POINTER = ("Saved project memory: read .grag/brief/INDEX.md, then the matching record file, "
+           "before re-investigating a topic. Each file states when its freshness was checked.")
+
+
+def sync(client: GraphClient, out: Path) -> dict:
+    """Write the static index and one file per current memory record."""
+    items = _index_items(client)
+    checked = _now()  # get_context applies the current-evidence policy
+    records: list[tuple[str, dict]] = []
+    ids = [item["id"] for item in items]
+    for start in range(0, len(ids), 16):
+        reply = client.call("get_context", ContextRequest(node_ids=ids[start:start + 16], hops=0, token_budget=32_768))
+        nodes = {n["id"]: n for n in reply["subgraph"]["nodes"]}
+        records.extend((node_id, nodes[node_id]) for node_id in ids[start:start + 16] if node_id in nodes)
+    anchors = _anchors(client, [node_id for node_id, _ in records])
+    out.mkdir(parents=True, exist_ok=True)
+    written = []
+    for node_id, node in records:
+        path = out / _file_name(node_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(render_record(node, anchors.get(node_id), live=False, checked_at=checked), encoding="utf-8")
+        written.append(str(path))
+    (out / "INDEX.md").write_text(render_index([i for i in items if i["id"] in dict(records)], link=True),
+                                  encoding="utf-8")
+    return {"index": str(out / "INDEX.md"), "records": len(written), "checked_at": checked, "pointer": POINTER}
+
+
+def _session_state(session_id: str) -> Path:
+    digest = hashlib.sha256(session_id.encode()).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / "grag-brief" / f"{digest}.json"
+
+
+def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0) -> str:
+    """Claude Code SessionStart/UserPromptSubmit adapter. Never raises."""
+    try:
+        event = json.loads(raw)
+        name = event.get("hook_event_name")
+        if name not in ("SessionStart", "UserPromptSubmit"):
+            return ""
+        from grag.admin import find_server
+
+        db = config.db_path.expanduser().resolve()
+        if not config.server_url and not db.exists() and not find_server(db.parent):
+            return ""  # never create a database from a hook
+        with GraphClient(config, timeout=timeout) as client:
+            if name == "SessionStart":
+                text = session_brief(client)
+            else:
+                state = _session_state(str(event.get("session_id", "")))
+                try:
+                    seen = json.loads(state.read_text())
+                except (OSError, ValueError):
+                    seen = {}
+                text, shown = prompt_brief(client, str(event.get("prompt", "")), seen=seen)
+                if shown:
+                    state.parent.mkdir(parents=True, exist_ok=True)
+                    seen.update(shown)
+                    state.write_text(json.dumps(seen))
+        if not text:
+            return ""
+        return json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}})
+    except Exception:  # noqa: BLE001 - a memory hook must never block the user's prompt
+        return ""
+
+
+def brief_command(args: Any, config: GragConfig) -> int:
+    if args.brief_cmd == "hook":
+        sys.stdout.write(hook_claude(sys.stdin.read(), config))
+        return 0
+    with GraphClient(config) as client:
+        if args.brief_cmd == "sync":
+            print(json.dumps(sync(client, Path(args.out)), ensure_ascii=False, indent=2))
+        elif args.prompt is None:
+            print(render_index(_index_items(client), link=False), end="")
+        elif args.explain:
+            chosen, diagnostics = select(client, args.prompt)
+            print(json.dumps({"selected": [n["id"] for n in chosen], "candidates": diagnostics}, indent=2))
+        else:
+            print(prompt_brief(client, args.prompt)[0] or "No saved record matches this prompt.", end="")
+    return 0

@@ -1,0 +1,106 @@
+"""Push-brief prototype: deterministic memory briefs delivered without tool calls."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from grag import brief
+from grag.client import GraphClient
+from grag.config import GragConfig
+from grag.core.types import (
+    DefineSchemaRequest,
+    EvidenceUpdate,
+    UpsertNode,
+    UpsertNodesRequest,
+)
+
+RECORDS = {
+    "cache-buckets": ("Usage accounting: logical input counts every cache bucket",
+                      "How logical input tokens relate to uncached input, cache reads and cache writes.",
+                      "Logical input is uncached + cache_read + cache_write; each bucket is kept separately."),
+    "retry-budget": ("Router: retry budget for slow upstream calls",
+                     "How many times the router retries a slow upstream call and its deadline.",
+                     "Two retries within a 30 second deadline; the third failure is returned."),
+    "skill-gate": ("Turn completion: explicit outcome when no skill activates",
+                   "What a turn reports when the model never selects a skill after bounded retries.",
+                   "The turn reports select_skill_required after two nudges."),
+}
+
+
+@pytest.fixture()
+def graph(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAG_EMBED_PROVIDER", "")
+    monkeypatch.setenv("GRAG_AUTO_REFRESH_CODE", "0")
+    monkeypatch.setattr("grag.admin.find_server", lambda db: None)
+    monkeypatch.setattr(brief.tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    config = GragConfig(db_path=tmp_path / "memory.lbdb", buffer_pool_size=128 * 1024**2)
+    cited = {key: tmp_path / f"{key}.py" for key in RECORDS}
+    with GraphClient(config) as client:
+        client.call("define_schema", DefineSchemaRequest(preset="memory"))
+        for key, (title, scope, body) in RECORDS.items():
+            cited[key].write_text(f"# {key} v1\n")
+            client.call("upsert_nodes", UpsertNodesRequest(nodes=[UpsertNode(
+                label="Decision", key=key, properties={"title": title, "scope": scope, "body": body},
+                source=f"discussion 2026-09-23; {cited[key]}:1", expected_revision="absent", evidence=EvidenceUpdate())]))
+    return config, cited
+
+
+def _hook(config, prompt, session="s1"):
+    raw = brief.hook_claude(json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": session,
+                                        "prompt": prompt, "cwd": "."}), config)
+    return json.loads(raw)["hookSpecificOutput"]["additionalContext"] if raw else ""
+
+
+def test_prompt_selects_its_record_and_unrelated_prompts_get_nothing(graph):
+    config, _ = graph
+    with GraphClient(config) as client:
+        chosen, diagnostics = brief.select(client, "How are cache reads and cache writes counted in logical input usage?")
+        assert [n["id"] for n in chosen] == ["Decision:cache-buckets"]
+        assert diagnostics[0]["distinct"]
+        assert brief.select(client, "What's the difference between a list and a tuple in Python?")[0] == []
+
+
+def test_hook_injects_live_freshness_once_per_revision(graph):
+    config, cited = graph
+    prompt = "Remind me how the router retry budget and deadline work for slow upstream calls."
+    text = _hook(config, prompt)
+    assert "`Decision:retry-budget` · revision `" in text and "Two retries" in text
+    assert "checked now" in text and "none of 1 cited files changed" in text
+    assert _hook(config, prompt) == ""  # already shown in this session
+    cited["retry-budget"].write_text("# retry-budget v2\n")
+    fresh = _hook(config, prompt, session="s2")
+    assert f"changed since saved: `{cited['retry-budget']}`" in fresh
+    assert len(fresh) < brief.HOOK_CHAR_LIMIT
+
+
+def test_session_start_lists_the_index(graph):
+    config, _ = graph
+    raw = brief.hook_claude(json.dumps({"hook_event_name": "SessionStart", "source": "startup"}), config)
+    text = json.loads(raw)["hookSpecificOutput"]["additionalContext"]
+    assert text.count("\n- `Decision:") == 3 and len(text.encode()) < 1500
+
+
+def test_sync_writes_static_files_that_date_their_freshness(graph, tmp_path):
+    config, _ = graph
+    with GraphClient(config) as client:
+        result = brief.sync(client, tmp_path / "brief")
+    assert result["records"] == 3 and len(brief.POINTER.encode()) <= 400
+    index = (tmp_path / "brief/INDEX.md").read_text()
+    link = index.split("](", 2)[1].split(")", 1)[0]
+    record = (tmp_path / "brief" / link).read_text()
+    assert "later edits are not reflected" in record and "checked now" not in record
+    assert "revision `" in record
+
+
+@pytest.mark.parametrize("raw", ["not json", "{}", json.dumps({"hook_event_name": "Stop"})])
+def test_hook_fails_open(graph, raw):
+    assert brief.hook_claude(raw, graph[0]) == ""
+
+
+def test_hook_is_silent_without_a_database(tmp_path, monkeypatch):
+    monkeypatch.setattr("grag.admin.find_server", lambda db: None)
+    config = GragConfig(db_path=tmp_path / "missing" / "absent.lbdb")
+    event = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "anything", "session_id": "x"})
+    assert brief.hook_claude(event, config) == ""
+    assert not (tmp_path / "missing").exists()

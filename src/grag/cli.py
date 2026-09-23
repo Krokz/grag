@@ -258,6 +258,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     adopt.add_argument("--allow-similar", action="store_true", help="create preset tables even when a near-duplicate table exists")
     adopt.add_argument("--json", action="store_true")
+    brief = sub.add_parser("brief", help="prototype: deliver saved memory as Markdown briefs without tool calls")
+    brief_sub = brief.add_subparsers(dest="brief_cmd", required=True)
+    brief_show = brief_sub.add_parser("show", help="print the index, or the records a prompt selects")
+    brief_show.add_argument("--prompt", help="select records for this prompt (live freshness)")
+    brief_show.add_argument("--explain", action="store_true", help="print the gate's per-candidate stems")
+    brief_sync = brief_sub.add_parser("sync", help="write INDEX.md and one file per current memory record")
+    brief_sync.add_argument("--out", default=".grag/brief", help="output directory (default: .grag/brief)")
+    brief_hook = brief_sub.add_parser("hook", help="harness hook adapter: reads the event on stdin; never fails")
+    brief_hook.add_argument("harness", choices=["claude"])
     search = sub.add_parser("search", help="retrieve knowledge from the selected graph")
     search.add_argument("query")
     search.add_argument("--label", action="append", dest="labels")
@@ -658,6 +667,10 @@ def main(argv: list[str] | None = None) -> int:
             except GragError as exc:
                 print(str(exc), file=sys.stderr)
                 return 1
+    elif args.cmd == "brief":
+        from grag.brief import brief_command
+
+        return brief_command(args, cfg)
     elif args.cmd in ("ingest", "ingest-code", "remember", "inspect", "retire", "memory", "search", "context"):
         from pydantic import ValidationError
 
