@@ -106,3 +106,14 @@ def test_hook_is_silent_without_a_database(tmp_path, monkeypatch):
     event = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "anything", "session_id": "x"})
     assert brief.hook_claude(event, config) == ""
     assert not (tmp_path / "missing").exists()
+
+
+def test_words_naming_the_checkout_never_select_a_record(graph, tmp_path):
+    config, _ = graph
+    project = tmp_path / "router-budget"
+    (project / ".git").mkdir(parents=True)
+    assert {"router", "budget"} <= brief.context_words(str(project / "src"))
+    prompt = "Update the router-budget README with local setup steps."
+    with GraphClient(config) as client:
+        assert [n["id"] for n in brief.select(client, prompt)[0]] == ["Decision:retry-budget"]
+        assert brief.select(client, prompt, cwd=str(project))[0] == []

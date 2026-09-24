@@ -18,10 +18,12 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
 import unicodedata
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -35,10 +37,12 @@ MEMORY_LABELS = ("Decision", "Insight", "Task", "Question")
 HOOK_CHAR_LIMIT = 9_000  # Claude Code moves hook context over 10,000 characters to a file
 INDEX_LIMIT = 30
 
-# Frozen with the protocol (audits/2026-09-23-push-brief-protocol.md) before scoring.
+# Gate candidate (a), frozen in audits/2026-09-24-push-brief-gate-protocol.md.
 TOP_K = 3
 MIN_DISTINCT_STEMS = 2
-MAX_RECORDS = 2
+MAX_RECORDS = 1
+_PROJECT_MARKERS = (".git", "pyproject.toml", "package.json", "go.mod", "Cargo.toml", "setup.py", "pom.xml",
+                    "build.gradle")
 _STOPWORDS = frozenset({
     "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are",
     "as", "at", "be", "because", "been", "before", "being", "below", "between", "both", "but",
@@ -77,28 +81,66 @@ def _about(props: dict[str, Any]) -> str:
     return " ".join(str(props.get(p) or "") for p in ("title", "scope"))
 
 
-def select(client: GraphClient, prompt: str, labels: tuple[str, ...] = MEMORY_LABELS) -> tuple[list[dict], list[dict]]:
+def context_words(cwd: str | None) -> set[str]:
+    """Words naming the checkout: its project root and the project directories directly
+    inside it. They name where the user works, not what a prompt is about."""
+    if not cwd:
+        return set()
+    path = Path(cwd).expanduser().resolve()
+    root = next((p for p in [path, *path.parents] if (p / ".git").exists()), path)
+    names = [root.name]
+    try:
+        children = sorted(root.iterdir())[:500]
+    except OSError:
+        children = []
+    names += [c.name for c in children if c.is_dir() and any((c / m).exists() for m in _PROJECT_MARKERS)]
+    words: set[str] = set()
+    for name in names:
+        for word in _WORDS.findall(name.casefold()):
+            words.add(word)
+            words.update(re.findall(r"[^\W\d_]+|\d+", word))
+    return words
+
+
+def _bigrams(stems: list[str], context: set[str]) -> set[tuple[str, str]]:
+    return {(a, b) for a, b in pairwise(stems) if a not in context and b not in context}
+
+
+def select(client: GraphClient, prompt: str, labels: tuple[str, ...] = MEMORY_LABELS, *,
+           cwd: str | None = None) -> tuple[list[dict], list[dict]]:
     """Records a prompt selects under the frozen gate, plus per-candidate diagnostics.
 
-    Candidates are the top search hits among memory labels. A candidate qualifies
-    when enough prompt stems appear in its title/scope and in no other candidate's.
+    Candidates are the top search hits among memory labels, read in full. A candidate
+    qualifies with enough prompt stems in its title/scope that no other candidate has,
+    or with a title word pair the prompt repeats and no other title has. Words naming
+    the checkout never count. Only the first qualifying candidate is chosen.
     """
     reply = client.call("search_knowledge", SearchRequest(query=prompt, labels=list(labels), hops=0, top_k=TOP_K))
-    seeds = [s["node"] for s in reply.get("seeds", [])][:TOP_K]
-    if not seeds:
+    ids = [s["node"]["id"] for s in reply.get("seeds", [])][:TOP_K]
+    if not ids:
         return [], []
-    prompt_words = set(_words(prompt))
-    about_words = [set(_words(_about(node["properties"]))) for node in seeds]
-    stems = _stems(client, prompt_words.union(*about_words))
-    prompt_stems = {stems[w] for w in prompt_words}
+    full = client.call("get_context", ContextRequest(node_ids=ids, hops=0, token_budget=32_768))
+    by_id = {n["id"]: n for n in full["subgraph"]["nodes"]}
+    seeds = [by_id[i] for i in ids if i in by_id]
+    prompt_seq = _words(prompt)
+    title_seqs = [_words(str(n["properties"].get("title") or "")) for n in seeds]
+    about_words = [set(_words(_about(n["properties"]))) for n in seeds]
+    context = context_words(cwd)
+    stems = _stems(client, set(prompt_seq).union(*about_words, *map(set, title_seqs), context))
+    context_stems = {stems[w] for w in context}
+    prompt_stems = {stems[w] for w in prompt_seq} - context_stems
+    prompt_pairs = _bigrams([stems[w] for w in prompt_seq], context_stems)
     about_stems = [{stems[w] for w in words} for words in about_words]
+    title_pairs = [_bigrams([stems[w] for w in seq], context_stems) for seq in title_seqs]
     chosen: list[dict] = []
     diagnostics: list[dict] = []
     for i, node in enumerate(seeds):
         others = set().union(*(s for j, s in enumerate(about_stems) if j != i))
+        other_pairs = set().union(*(p for j, p in enumerate(title_pairs) if j != i))
         distinct = sorted((about_stems[i] - others) & prompt_stems)
-        diagnostics.append({"id": node["id"], "rank": i + 1, "distinct": distinct})
-        if len(distinct) >= MIN_DISTINCT_STEMS and len(chosen) < MAX_RECORDS:
+        pairs = sorted(" ".join(p) for p in (title_pairs[i] - other_pairs) & prompt_pairs)
+        diagnostics.append({"id": node["id"], "rank": i + 1, "distinct": distinct, "pairs": pairs})
+        if (len(distinct) >= MIN_DISTINCT_STEMS or pairs) and len(chosen) < MAX_RECORDS:
             chosen.append(node)
     return chosen, diagnostics
 
@@ -155,9 +197,10 @@ def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
-def prompt_brief(client: GraphClient, prompt: str, *, seen: dict[str, str] | None = None) -> tuple[str, dict[str, str]]:
+def prompt_brief(client: GraphClient, prompt: str, *, cwd: str | None = None,
+                 seen: dict[str, str] | None = None) -> tuple[str, dict[str, str]]:
     """Live Markdown for the records a prompt selects, skipping ones already shown."""
-    chosen, _ = select(client, prompt)
+    chosen, _ = select(client, prompt, cwd=cwd)
     if seen is not None:
         chosen = [n for n in chosen if seen.get(n["id"]) != n["properties"].get("_revision")]
     if not chosen:
@@ -262,7 +305,7 @@ def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0) -> str:
                     seen = json.loads(state.read_text())
                 except (OSError, ValueError):
                     seen = {}
-                text, shown = prompt_brief(client, str(event.get("prompt", "")), seen=seen)
+                text, shown = prompt_brief(client, str(event.get("prompt", "")), cwd=event.get("cwd"), seen=seen)
                 if shown:
                     state.parent.mkdir(parents=True, exist_ok=True)
                     seen.update(shown)
@@ -284,8 +327,9 @@ def brief_command(args: Any, config: GragConfig) -> int:
         elif args.prompt is None:
             print(render_index(_index_items(client), link=False), end="")
         elif args.explain:
-            chosen, diagnostics = select(client, args.prompt)
+            chosen, diagnostics = select(client, args.prompt, cwd=os.getcwd())
             print(json.dumps({"selected": [n["id"] for n in chosen], "candidates": diagnostics}, indent=2))
         else:
-            print(prompt_brief(client, args.prompt)[0] or "No saved record matches this prompt.", end="")
+            print(prompt_brief(client, args.prompt, cwd=os.getcwd())[0] or "No saved record matches this prompt.",
+                  end="")
     return 0
