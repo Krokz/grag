@@ -253,6 +253,8 @@ def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0) -> str:
             return ""  # never create a database from a hook
         with GraphClient(config, timeout=timeout) as client:
             if name == "SessionStart":
+                # A new, cleared or compacted context no longer holds earlier injections.
+                _session_state(str(event.get("session_id", ""))).unlink(missing_ok=True)
                 text = session_brief(client)
             else:
                 state = _session_state(str(event.get("session_id", "")))

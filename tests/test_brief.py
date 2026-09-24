@@ -68,6 +68,8 @@ def test_hook_injects_live_freshness_once_per_revision(graph):
     assert "`Decision:retry-budget` · revision `" in text and "Two retries" in text
     assert "checked now" in text and "none of 1 cited files changed" in text
     assert _hook(config, prompt) == ""  # already shown in this session
+    brief.hook_claude(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "compact"}), config)
+    assert "Two retries" in _hook(config, prompt)  # compaction dropped the earlier injection
     cited["retry-budget"].write_text("# retry-budget v2\n")
     fresh = _hook(config, prompt, session="s2")
     assert f"changed since saved: `{cited['retry-budget']}`" in fresh
