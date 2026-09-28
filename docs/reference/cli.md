@@ -64,6 +64,8 @@ corrections, retry semantics and the difference between retraction and deletion.
 | `init --ingest` | off | Also runs `ingest-code` on the resolved project root immediately. |
 | `init --ingest-if-empty` | off | Since 0.10.0: checks the selected local graph and sets up/indexes the checkout only when absent, empty or containing only the verified init marker. Other content skips setup and indexing. Mutually exclusive with `--ingest`; refuses remote servers and `--remove`. |
 | `init --memory-preset` | off | Since 0.13.0: also runs `memory adopt` on the selected local database after setup. Refuses remote servers and `--remove`. |
+| `init --delivery push` | `mcp` | Preview: no MCP. Claude Code and Cursor hooks push matching memory into context, rendered briefs go to `.grag/brief/`, and agents save memory with `grag remember`. Adopts the memory preset. See [Push memory into context](../guides/push-delivery.md). |
+| `brief show [--prompt TEXT] [--explain]` / `brief sync` / `brief hook claude\|cursor` | — | Preview: print the note index or the notes a prompt selects; render `.grag/brief/`; the hook adapters (read the event on stdin, never fail). |
 | `init --global-skill` | off | Since 0.10.0: installs only the user-level skill bundle so it can be invoked in new repos. Supports `--client`, `--dry-run` and `--remove`; does not open a database or configure MCP. Claude honors `CLAUDE_CONFIG_DIR` for its personal skill location. |
 | `init --remove` | off | Undoes init: removes the grag MCP entry and the CLAUDE.md block. |
 | `init --url` | off | Writes direct HTTP URL transport instead of stdio plus auto-serve; the shared server must already be running. |

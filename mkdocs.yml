@@ -80,6 +80,7 @@ nav:
       - Select sources and ignores: guides/source-scope.md
       - Index documents: guides/documents.md
       - Save and revise memory: guides/memory.md
+      - Push memory into context: guides/push-delivery.md
       - History and evidence: guides/history.md
       - Review memory in the UI: guides/ui.md
       - Resume work: guides/resume.md
