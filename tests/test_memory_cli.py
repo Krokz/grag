@@ -246,6 +246,35 @@ def test_remember_writes_and_corrects_preset_records(graph):
     assert "Nothing to save" in run("remember", "--label", "Decision", "--id", "retry", success=False).err
 
 
+def test_inspect_history_shows_the_replaced_version_and_remember_says_it_was_kept(graph):
+    _, run = graph
+    run("memory", "adopt")
+    saved = run("remember", "Logical input sums all three buckets.", "--label", "Decision", "--id", "usage",
+                "--title", "Usage", "--track-history", "--json")
+    first = run("inspect", "Decision:usage", "--history", "--json")
+    assert [e["sequence"] for e in first["history"]["entries"]] == [1] and "previous" not in first["history"]
+    output = run("remember", "Logical input is uncached only now.", "--label", "Decision", "--id", "usage",
+                 "--expected-revision", saved["revision"], "--reason", "source changed")
+    assert "History: the previous version is kept; compare with 'grag inspect Decision:usage --history'." in output.out
+    inspected = run("inspect", "Decision:usage", "--history", "--json")
+    assert inspected["node"]["body"] == "Logical input is uncached only now."
+    assert inspected["revision"] == run("inspect", "Decision:usage", "--json")["revision"]
+    assert [e["sequence"] for e in inspected["history"]["entries"]] == [2, 1]
+    assert inspected["history"]["previous"]["sequence"] == 1
+    assert inspected["history"]["previous"]["node"]["body"] == "Logical input sums all three buckets."
+    snapshot = run("inspect", "Decision:usage", "--revision", "1", "--json")
+    assert snapshot["sequence"] == 1 and "revision" not in snapshot  # a snapshot is never a write guard
+    assert snapshot["node"]["body"] == "Logical input sums all three buckets."
+    assert "No recorded evidence revision 9" in run("inspect", "Decision:usage", "--revision", "9", success=False).err
+    assert "add --history" in run("inspect", "Decision:usage", "--history-before", "2", success=False).err
+    older = run("inspect", "Decision:usage", "--history", "--history-before", "2", "--json")["history"]
+    assert [e["sequence"] for e in older["entries"]] == [1] and "previous" not in older
+    # Untracked records have no history; an unguarded overwrite says so.
+    run("remember", "plain", "--label", "Decision", "--id", "plain")
+    assert run("inspect", "Decision:plain", "--history", "--json")["history"]["entries"] == []
+    assert "previous version was overwritten" in run("remember", "plainer", "--label", "Decision", "--id", "plain").out
+
+
 def test_remember_refreshes_push_briefs(graph):
     config, run = graph
     brief_dir = config.db_path.parent / ".grag" / "brief"  # the fixture's cwd is the database folder

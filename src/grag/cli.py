@@ -244,6 +244,13 @@ def main(argv: list[str] | None = None) -> int:
     inspect_node = sub.add_parser("inspect", help="read one whole node and its current revision (unfiltered; query response limits apply)")
     inspect_node.add_argument("node_id", help="canonical Label:key")
     inspect_node.add_argument("--freshness", choices=["allow_stale", "wait", "require"], default="allow_stale")
+    inspect_history = inspect_node.add_mutually_exclusive_group()
+    inspect_history.add_argument("--history", action="store_true",
+                                 help="also list the correction history and show the version the last correction replaced")
+    inspect_history.add_argument("--revision", type=int, metavar="SEQUENCE",
+                                 help="show one saved version by its history sequence number (not the revision token)")
+    inspect_node.add_argument("--history-before", type=int, metavar="SEQUENCE",
+                              help="continue --history using its next_before cursor")
     inspect_node.add_argument("--json", action="store_true")
     retire = sub.add_parser("retire", help="retract a memory from current retrieval, preserving content, relationships and history")
     retire.add_argument("node_id", help="canonical Label:key")

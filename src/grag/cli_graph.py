@@ -55,11 +55,34 @@ def _inspect(client: GraphClient, args: argparse.Namespace) -> dict:
     if result["truncated"]:
         raise ConfigurationError("Node inspection was incomplete; no revision was selected.")
     node = result["rows"][0][0]
-    return {"node_id": make_node_id(label, node[primary]), "database": client.target,
-            "revision": node["_revision"], "freshness": result["freshness"],
-            "evidence_policy": "all",
-            "node": {key: value for key, value in node.items()
-                     if key not in {"_ID", "_LABEL"} and value is not None}}
+    node_id = make_node_id(label, node[primary])
+    if args.revision is not None:
+        return {"node_id": node_id, "database": client.target, "sequence": args.revision,
+                "evidence_policy": "all", "node": _snapshot(client, node_id, args.revision)}
+    inspected = {"node_id": node_id, "database": client.target,
+                 "revision": node["_revision"], "freshness": result["freshness"],
+                 "evidence_policy": "all",
+                 "node": {key: value for key, value in node.items()
+                          if key not in {"_ID", "_LABEL"} and value is not None}}
+    if args.history:
+        history = client.call("get_context", ContextRequest(
+            node_ids=[node_id], history=True, history_before=args.history_before, evidence="all"))["history"]
+        # The version a correction replaced is what callers compare against, so include it.
+        current = node.get("_evidence_seq")
+        earlier = [e["sequence"] for e in history["entries"] if current is None or e["sequence"] < current]
+        if args.history_before is None and earlier:
+            history["previous"] = {"sequence": earlier[0], "node": _snapshot(client, node_id, earlier[0])}
+        inspected["history"] = history
+    return inspected
+
+
+def _snapshot(client: GraphClient, node_id: str, sequence: int) -> dict:
+    reply = client.call("get_context", ContextRequest(
+        node_ids=[node_id], revision=sequence, evidence="all", hops=0, token_budget=32_768))
+    if reply["truncated"] or reply["omitted_properties"] or not reply["subgraph"]["nodes"]:
+        raise ConfigurationError(f"Revision {sequence} of {node_id} did not fit in one reply; nothing was shown.",
+                                 hint="Page it with get_context(revision=..., text_property=...).")
+    return {key: value for key, value in reply["subgraph"]["nodes"][0]["properties"].items() if value is not None}
 
 
 def _print_mutation(result: dict, client: GraphClient, args: argparse.Namespace, node_id: str) -> None:
@@ -79,6 +102,11 @@ def _print_mutation(result: dict, client: GraphClient, args: argparse.Namespace,
         print(f"Saved {node_id} in {client.target}.")
     if result.get("revision"):
         print(f"Revision: {result['revision']}")
+    kept = result.get("history", {}).get(node_id)
+    if kept == "recorded":
+        print(f"History: the previous version is kept; compare with 'grag inspect {node_id} --history'.")
+    elif kept == "not_recorded":
+        print("History: the previous version was overwritten; pass --reason or --track-history to keep it next time.")
     for warning in result.get("warnings", []):
         print(f"Warning: {warning}")
 
@@ -184,6 +212,8 @@ def graph_command(args: argparse.Namespace, cfg: GragConfig) -> int:
         return 0
     if args.cmd == "remember" and args.operation_id and not args.id:
         raise ConfigurationError("remember --operation-id requires --id so retries address the same memory.")
+    if args.cmd == "inspect" and args.history_before is not None and not args.history:
+        raise ConfigurationError("--history-before continues a history listing; add --history.")
     if args.cmd == "retire" and args.expected_revision == "absent":
         raise ConfigurationError("retire requires an existing revision token; use grag inspect Label:key first.")
     with GraphClient(cfg) as client:

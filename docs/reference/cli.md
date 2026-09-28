@@ -32,6 +32,7 @@ These commands use the same database resolution and owner routing as ingestion:
 | `remember --track-history` / `--reason TEXT` | off / unset | Since 0.10.0: either enables correction history; create-only without an explicit revision guard. |
 | `remember/retire --operation-id ID` | unset | Since 0.10.0: durable receipt for an exact retry; `remember` requires `--id`. Replay revisions describe the original commit. |
 | `inspect Label:key` | — | Since 0.10.0: reads current content and revision, including excluded evidence. Ordinary query limits apply; no context token budget. |
+| `inspect --history` / `--revision N` | off / unset | Preview: `--history` adds the correction history and the full version the last correction replaced; `--revision N` shows one saved version by history sequence (not a revision token). Mutually exclusive; `--history-before N` continues a long history. |
 | `retire Label:key --expected-revision TOKEN` | required existing token | Since 0.10.0: retracts from current retrieval while preserving content, links and history; clears a supersession pointer. `--reason` records why; optional `--source` replaces provenance. |
 | `search QUERY --label NAME` | all searchable labels | Searches the selected graph; repeat `--label` to narrow it to several labels. |
 | `context Label:key [...]` | — | Fetches context for the supplied canonical node IDs. |
