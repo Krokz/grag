@@ -455,6 +455,12 @@ def main(argv: list[str] | None = None) -> int:
         help="also adopt the optional memory schema preset (same as 'grag memory adopt')",
     )
     init.add_argument(
+        "--delivery", choices=["mcp", "push"], default="mcp",
+        help="mcp (default): register the grag MCP server and skill. push: no MCP; Claude Code and "
+        "Cursor hooks push matching memory into context, rendered briefs live in .grag/brief, and "
+        "agents save memory with 'grag remember' (adopts the memory preset)",
+    )
+    init.add_argument(
         "--global-skill", action="store_true",
         help="install only the user-level grag skill so it is available in new repos; no database or MCP registration",
     )
@@ -848,6 +854,7 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
         detect_clients,
         plan_claude_md_op,
         plan_mcp_ops,
+        plan_push_ops,
         plan_remove_ops,
         plan_skill_ops,
         preview_ops,
@@ -867,6 +874,9 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
     project_root = find_root()
     if args.ingest_if_empty and (args.server_url or cfg.server_url or args.remove):
         raise ProjectConfigError("--ingest-if-empty needs a local checkout database and cannot be combined with --remove or a remote server.")
+    push = args.delivery == "push"
+    if push and (args.server_url or cfg.server_url or args.url):
+        raise ProjectConfigError("--delivery push needs a local checkout database; it cannot be combined with a remote server or --url.")
     if args.memory_preset and (args.server_url or cfg.server_url or args.remove):
         raise ProjectConfigError("--memory-preset needs a local checkout database and cannot be combined with --remove or a remote server; use 'grag --server-url <url> memory adopt' for a remote graph.")
     if args.client == "codex" and not args.no_mcp and not args.remove:
@@ -954,10 +964,12 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
 
     ops: list[WriteOp | SkipOp | DeleteOp] = []
     mcp_ops = []
-    if not args.no_mcp:
+    if push:
+        ops.extend(plan_push_ops(clients, project_root, db_path, claude_md=not args.no_claude_md))
+    if not args.no_mcp and not push:
         mcp_ops = plan_mcp_ops(clients, project_root, db_path, stdio=not args.url, port=port, server_url=server_url, server_db=args.server_db, auto_embed=not args.ingest_if_empty)
         ops.extend(mcp_ops)
-    if not args.no_claude_md:
+    if not args.no_claude_md and not push:
         ops.append(
             plan_claude_md_op(
                 project_root,
@@ -967,16 +979,18 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
                 server_db=args.server_db,
             )
         )
-    if not args.no_skill:
+    if not args.no_skill and not push:
         ops.extend(plan_skill_ops(clients, project_root))
 
     if not server_url:
-        ops.extend(identity_ops(project_root, identity))
+        ops.extend(identity_ops(project_root, identity, ignore=("/project.json", "/brief/") if push else ("/project.json",)))
 
     if args.dry_run:
         preview_ops(ops)
-        if args.memory_preset:
+        if args.memory_preset or push:
             print(f"Would adopt the memory preset in {db_path}")
+        if push:
+            print(f"Would render memory briefs into {project_root / '.grag' / 'brief'}")
         return 0
 
     if args.ingest_if_empty:
@@ -1001,7 +1015,7 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
     elif mcp_ops:
         print("Client connection unverified (--no-verify). Rerun init to verify it.")
 
-    if args.memory_preset:
+    if args.memory_preset or push:
         from grag.cli_graph import preset_lines
         from grag.client import GraphClient
         from grag.core.types import DefineSchemaRequest
@@ -1010,6 +1024,11 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
         with GraphClient(cfg) as client:
             result = client.call("define_schema", DefineSchemaRequest(preset="memory"))
             print("\n" + "\n".join(preset_lines(result["preset"], client.target)))
+            if push:
+                from grag.brief import sync
+
+                rendered = sync(client, project_root / ".grag" / "brief")
+                print(f"Rendered {rendered['records']} memory brief(s) into {project_root / '.grag' / 'brief'}")
 
     if args.ingest_if_empty:
         import json
@@ -1027,6 +1046,17 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
         summary = ingest_code_paths(cfg, [project_root])
         print(summary)
 
+    if push:
+        hooked = [c for c in clients if c in ("claude", "cursor")]
+        others = [c for c in clients if c not in ("claude", "cursor")]
+        print(
+            "\nDone (push delivery). Next steps:\n"
+            f"  1. Restart {', '.join(hooked) or 'your client'} so it loads the grag hooks. The first session "
+            "starts the grag server in the background; memory arrives from the next prompt on.\n"
+            "  2. Save memory from any session with 'grag remember' (see the grag block in CLAUDE.md).\n"
+            + (f"  Note: {', '.join(others)} get no hooks; point them at .grag/brief/INDEX.md.\n" if others else "")
+        )
+        return 0
     if server_url:
         print(
             "\nDone. Next steps:\n"
@@ -1058,7 +1088,7 @@ def _global_skill_command(args: argparse.Namespace) -> int:
     from grag.project import apply_ops, plan_global_skill_ops, preview_ops
     from grag.project_files import ProjectConfigError
 
-    if any((args.db, args.db_dir, args.port, args.ingest, args.ingest_if_empty, args.memory_preset,
+    if any((args.db, args.db_dir, args.port, args.ingest, args.ingest_if_empty, args.memory_preset, args.delivery != "mcp",
             args.server_url, args.server_db, args.url, args.no_mcp,
             args.no_claude_md, args.no_skill, args.no_verify)):
         raise ProjectConfigError("--global-skill supports --client, --dry-run and --remove only; it does not configure a project or database.")

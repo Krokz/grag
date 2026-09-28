@@ -148,22 +148,26 @@ def explicit_database(args: object) -> bool:
     )
 
 
-def identity_ops(root: Path, identity: ProjectIdentity) -> list[WriteOp]:
+_IGNORE_NOTES = {
+    "/project.json": "# Local checkout identity and database path.",
+    "/brief/": "# Rendered memory briefs are local, like the database.",
+}
+
+
+def identity_ops(root: Path, identity: ProjectIdentity, *, ignore: tuple[str, ...] = ("/project.json",)) -> list[WriteOp]:
     path = root / MANIFEST
     ops = [WriteOp(path, json.dumps(asdict(identity), indent=2) + "\n", snapshot(path))]
-    ignore = path.parent / ".gitignore"
-    before = snapshot(ignore)
+    ignore_path = path.parent / ".gitignore"
+    before = snapshot(ignore_path)
     content = before.text if before.data is not None else ""
-    if not content.rstrip().endswith("/project.json"):
-        ops.append(
-            WriteOp(
-                ignore,
-                content
-                + ("\n" if content and not content.endswith("\n") else "")
-                + "# Local checkout identity and database path.\n/project.json\n",
-                before,
-            )
-        )
+    present = {line.strip() for line in content.splitlines()}
+    missing = [line for line in ignore if line not in present
+               and not (line == "/project.json" and content.rstrip().endswith("/project.json"))]
+    if missing:
+        content += "\n" if content and not content.endswith("\n") else ""
+        for line in missing:
+            content += f"{_IGNORE_NOTES.get(line, '# grag')}\n{line}\n"
+        ops.append(WriteOp(ignore_path, content, before))
     return ops
 
 

@@ -618,6 +618,135 @@ def _block_span(path: Path, text: str) -> tuple[int, int] | None:
 
 
 # ---------------------------------------------------------------------------
+# push delivery (grag init --delivery push)
+# ---------------------------------------------------------------------------
+
+_HOOK_MARKER = {"claude": "brief hook claude", "cursor": "brief hook cursor"}
+_CLAUDE_EVENTS = {"SessionStart": "startup|resume|clear|compact", "UserPromptSubmit": None}
+_CURSOR_EVENTS = ("sessionStart", "beforeSubmitPrompt", "postToolUse")
+_RULE_MARKER = "<!-- grag-managed rule: memory -->"
+
+
+def _hook_command(db_path: Path, harness: str) -> str:
+    import shlex
+
+    return f"{shlex.quote(_grag_bin())} --db {shlex.quote(str(db_path.resolve()))} brief hook {harness}"
+
+
+def _mentions(value: object, marker: str) -> bool:
+    return isinstance(value, dict) and marker in str(value.get("command", ""))
+
+
+def _hooks_op(path: Path, harness: str, db_path: Path | None) -> WriteOp | None:
+    """Add (db_path given) or remove (None) grag's hook entries, keeping every other hook."""
+    marker = _HOOK_MARKER[harness]
+    before = snapshot(path)
+    try:
+        data = json.loads(before.text) if before.data is not None and before.text.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise ProjectConfigError(f"{path}: line {exc.lineno}, column {exc.colno}: {exc.msg}; left intact") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
+        raise ProjectConfigError(f"{path}: expected a JSON object with a 'hooks' object; left intact")
+    hooks = data.setdefault("hooks", {})
+    for event in list(hooks):
+        groups = hooks[event] if isinstance(hooks[event], list) else []
+        kept = []
+        for group in groups:
+            if harness == "claude" and isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                inner = [h for h in group["hooks"] if not _mentions(h, marker)]
+                if inner:
+                    kept.append({**group, "hooks": inner})
+            elif not _mentions(group, marker):
+                kept.append(group)
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
+    if db_path is not None:
+        command = _hook_command(db_path, harness)
+        if harness == "claude":
+            for event, matcher in _CLAUDE_EVENTS.items():
+                entry: dict = {"hooks": [{"type": "command", "command": command, "timeout": 30}]}
+                if matcher:
+                    entry = {"matcher": matcher, **entry}
+                hooks.setdefault(event, []).append(entry)
+        else:
+            data.setdefault("version", 1)
+            for event in _CURSOR_EVENTS:
+                hooks.setdefault(event, []).append({"command": command, "timeout": 30})
+    if not hooks:
+        del data["hooks"]
+    content = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    if before.data is None and db_path is None:
+        return None
+    if before.data is not None and content == before.text:
+        return None
+    return WriteOp(path, content, before)
+
+
+def _cursor_rule() -> str:
+    from grag.brief import POINTER
+
+    return f"---\ndescription: Saved project memory from grag\nalwaysApply: true\n---\n{_RULE_MARKER}\n{POINTER}\n"
+
+
+def _rule_op(project_root: Path, *, remove: bool = False) -> WriteOp | DeleteOp | SkipOp | None:
+    path = project_root / ".cursor" / "rules" / "grag-memory.mdc"
+    before = snapshot(path)
+    if before.data is not None and _RULE_MARKER not in before.text:
+        return SkipOp(path, "user content; not a grag-managed rule")
+    if remove:
+        return DeleteOp(path, before) if before.data is not None else None
+    content = _cursor_rule()
+    return None if before.text == content else WriteOp(path, content, before)
+
+
+def _push_md_block(db_path: Path) -> str:
+    return (
+        f"{_BLOCK_START}\n"
+        "## grag (push delivery)\n\n"
+        "Saved project memory that matches a request is added to your context automatically, "
+        "with a freshness line: recheck any file it says changed before relying on the note. "
+        "The full list is `.grag/brief/INDEX.md`.\n\n"
+        "Save a decision, finding, task or open question a later session should know, with its "
+        "reason, scope, source and limits:  \n"
+        '`grag remember "<body>" --label Decision|Insight|Task|Question --id <slug> --title "<title>" '
+        '--scope "<scope>" --source "<discussion or file:line>" --track-history`  \n'
+        "Correct one with its key and revision (omit the text to change only `--status`):  \n"
+        '`grag remember "<body>" --label <Label> --id <key> --expected-revision <revision> --reason "<why>"`  \n'
+        f"Database: `{db_path.resolve()}`\n"
+        f"{_BLOCK_END}"
+    )
+
+
+def plan_push_ops(clients: list[str], project_root: Path, db_path: Path, *, claude_md: bool = True) -> list[WriteOp | DeleteOp | SkipOp]:
+    """Hooks for Claude Code and Cursor, the Cursor rule and the push CLAUDE.md block.
+    Other harnesses use the files layer only. (identity_ops ignores `.grag/brief/`.)"""
+    ops: list[WriteOp | DeleteOp | SkipOp | None] = []
+    if "claude" in clients:
+        ops.append(_hooks_op(project_root / ".claude" / "settings.json", "claude", db_path))
+    if "cursor" in clients:
+        ops.append(_hooks_op(project_root / ".cursor" / "hooks.json", "cursor", db_path))
+        ops.append(_rule_op(project_root))
+    if claude_md:
+        path = project_root / "CLAUDE.md"
+        op = plan_claude_md_op(project_root, db_path)
+        block = _push_md_block(db_path)
+        text = op.before.text
+        span = _block_span(path, text) if op.before.data is not None else None
+        newline = "\r\n" if "\r\n" in text else "\n"
+        block = block.replace("\n", newline)
+        if span is not None:
+            content = text[: span[0]] + block + text[span[1]:]
+        elif op.before.data is not None:
+            content = text + (newline if text.endswith("\n") else newline * 2) + block + newline
+        else:
+            content = block + "\n"
+        ops.append(WriteOp(path, content, op.before))
+    return [op for op in ops if op is not None]
+
+
+# ---------------------------------------------------------------------------
 # removal (grag init --remove)
 # ---------------------------------------------------------------------------
 
@@ -654,6 +783,12 @@ def plan_remove_ops(
                 Path.home() / ".config" / "zed" / "settings.json", "context_servers"
             )
         )
+    if "claude" in clients:
+        ops.append(_hooks_op(project_root / ".claude" / "settings.json", "claude", None))
+    if "cursor" in clients:
+        ops.append(_hooks_op(project_root / ".cursor" / "hooks.json", "cursor", None))
+        rule = _rule_op(project_root, remove=True)
+        ops.append(rule if not isinstance(rule, SkipOp) else None)
     ops.append(plan_claude_md_removal(project_root))
     return [op for op in ops if op is not None] + plan_skill_removal_ops(
         clients, project_root

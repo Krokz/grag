@@ -1,0 +1,70 @@
+"""`grag init --delivery push`: hooks and briefs instead of MCP, merged safely and removable."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from grag.cli import main
+
+
+@pytest.fixture()
+def project(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    (root / ".git").mkdir(parents=True)
+    (root / ".cursor").mkdir()
+    for key in ("GRAG_DB_PATH", "GRAG_DB_DIR", "GRAG_SERVER_URL", "GRAG_EMBED_PROVIDER"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GRAG_AUTO_REFRESH_CODE", "0")
+    monkeypatch.setenv("GRAG_BUFFER_POOL_MB", "128")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr("grag.admin.find_server", lambda db: None)
+    monkeypatch.chdir(root)
+    # A user's own hooks and settings must survive.
+    (root / ".cursor/hooks.json").write_text(json.dumps({"version": 1, "hooks": {"stop": [{"command": "./notify.sh"}]}}))
+    (root / ".claude").mkdir()
+    (root / ".claude/settings.json").write_text(json.dumps({"permissions": {"allow": ["Bash(ls)"]}}))
+    return root, tmp_path / "memory.lbdb"
+
+
+def test_push_init_writes_hooks_rule_and_briefs_without_mcp(project, capsys):
+    root, db = project
+    args = ["--db", str(db), "init", "--client", "claude", "--no-verify", "--delivery", "push"]
+    assert main([*args, "--dry-run"]) == 0 and not (root / ".grag/brief").exists()
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "Rendered 0 memory brief(s)" in out and "Done (push delivery)" in out
+    claude = json.loads((root / ".claude/settings.json").read_text())
+    assert claude["permissions"] == {"allow": ["Bash(ls)"]}
+    assert "brief hook claude" in claude["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    assert claude["hooks"]["SessionStart"][0]["matcher"] == "startup|resume|clear|compact"
+    assert not (root / ".mcp.json").exists() and not (root / ".claude/skills").exists()
+    block = (root / "CLAUDE.md").read_text()
+    assert "push delivery" in block and "grag remember" in block
+    assert "/brief/" in (root / ".grag/.gitignore").read_text()
+    assert (root / ".grag/brief/INDEX.md").exists()
+    # Cursor too, keeping the user's own hook; repeat runs change nothing.
+    cursor_args = [*args[:4], "cursor", *args[5:]]
+    assert main(cursor_args) == 0
+    hooks = json.loads((root / ".cursor/hooks.json").read_text())
+    assert hooks["hooks"]["stop"] == [{"command": "./notify.sh"}]
+    assert all("brief hook cursor" in hooks["hooks"][e][0]["command"] for e in ("sessionStart", "beforeSubmitPrompt", "postToolUse"))
+    assert "alwaysApply: true" in (root / ".cursor/rules/grag-memory.mdc").read_text()
+    before = (root / ".cursor/hooks.json").read_text()
+    assert main(cursor_args) == 0 and (root / ".cursor/hooks.json").read_text() == before
+
+
+def test_remove_drops_only_grag_hooks(project):
+    root, db = project
+    for client in ("claude", "cursor"):
+        assert main(["--db", str(db), "init", "--client", client, "--no-verify", "--delivery", "push"]) == 0
+    assert main(["--db", str(db), "init", "--client", "cursor", "--remove"]) == 0
+    assert json.loads((root / ".cursor/hooks.json").read_text()) == {"version": 1, "hooks": {"stop": [{"command": "./notify.sh"}]}}
+    assert not (root / ".cursor/rules/grag-memory.mdc").exists()
+    assert main(["--db", str(db), "init", "--client", "claude", "--remove"]) == 0
+    assert json.loads((root / ".claude/settings.json").read_text()) == {"permissions": {"allow": ["Bash(ls)"]}}
+
+
+def test_push_refuses_remote_servers(project):
+    assert main(["init", "--delivery", "push", "--server-url", "https://grag.example.com"]) == 1
