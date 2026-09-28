@@ -133,3 +133,20 @@ def test_adopting_an_existing_record_without_a_claim_change_sets_no_anchor(engin
     _save(engine, "usage", "Input counts all three cache buckets.", str(cited),
           expected_revision=content_revision(row), evidence=EvidenceUpdate())
     assert engine.execute("MATCH (n:Decision {id:'usage'}) RETURN n._source_files").rows[0][0] is None
+
+
+def test_status_only_updates_keep_pending_changes(engine, tmp_path):
+    """Workflow status is not claim text: marking a record done must not clear a change report."""
+    define_schema(engine, engine.config, DefineSchemaRequest(preset="memory"))
+    cited = tmp_path / "retry.py"
+    cited.write_text("v1\n")
+    upsert_nodes(engine, engine.config, UpsertNodesRequest(nodes=[UpsertNode(
+        label="Decision", key="retry", properties={"body": "Retry twice.", "status": "accepted"}, source=f"design; {cited}",
+        expected_revision="absent", evidence=EvidenceUpdate())]))
+    cited.write_text("v2\n")
+    def read():
+        return search_knowledge(engine, engine.config, SearchRequest(query="retry twice", labels=["Decision"], hops=0)).seeds[0].node.properties
+
+    upsert_nodes(engine, engine.config, UpsertNodesRequest(nodes=[UpsertNode(
+        label="Decision", key="retry", properties={"status": "done"}, expected_revision=read()["_revision"])]))
+    assert read()["_source_changed"] == [str(cited)]
