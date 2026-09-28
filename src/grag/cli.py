@@ -228,8 +228,11 @@ def main(argv: list[str] | None = None) -> int:
         "--max-file-kb", type=int, default=1024, help="skip files larger than this (KB)"
     )
 
-    remember = sub.add_parser("remember", help="save a text memory in the selected graph")
-    remember.add_argument("text")
+    remember = sub.add_parser("remember", help="save or correct a memory in the selected graph")
+    remember.add_argument("text", nargs="?", help="memory text; stored as body on preset tables (omit to keep the current text)")
+    remember.add_argument("--title", help="title (tables with a title column, e.g. the memory preset)")
+    remember.add_argument("--status", help="status (tables with a status column)")
+    remember.add_argument("--scope", help="scope (tables with a scope column)")
     remember.add_argument("--id", help="stable memory key (default: a new UUID)")
     remember.add_argument("--label", default="Memory")
     remember.add_argument("--source", default="grag remember")

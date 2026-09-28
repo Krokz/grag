@@ -83,6 +83,52 @@ def _print_mutation(result: dict, client: GraphClient, args: argparse.Namespace,
         print(f"Warning: {warning}")
 
 
+def _remember(client: GraphClient, args: argparse.Namespace) -> None:
+    """Save or correct one memory. Preset-style tables take the text as `body` plus optional
+    title/status/scope; other tables use the `id,text` convention. Omitted fields keep their values."""
+    from grag.core.presets import PRESETS
+
+    fields = {name: value for name, value in (("title", args.title), ("status", args.status), ("scope", args.scope))
+              if value is not None}
+    schema = client.call("describe_schema")
+    existing = next((t for t in schema["node_tables"] if t["name"] == args.label), None)
+    if existing:
+        columns = {p["name"]: p for p in existing["properties"]}
+        if not (columns.get("id", {}).get("is_primary_key") and columns["id"]["type"] == "STRING"):
+            raise ConfigurationError(f"{args.label} has no STRING id key.", hint="Choose another --label or write through MCP.")
+        text_column: str | None = "body" if columns.get("body", {}).get("type") == "STRING" else (
+            "text" if columns.get("text", {}).get("type") == "STRING" else None)
+        if args.text is not None and text_column is None:
+            raise ConfigurationError(f"{args.label} has no body or text column.", hint="Choose another --label or write through MCP.")
+        missing = sorted(name for name in fields if columns.get(name, {}).get("type") != "STRING")
+        if missing:
+            raise ConfigurationError(f"{args.label} has no STRING column for: {', '.join(missing)}.",
+                                     hint=f"Declared properties: {sorted(c for c in columns if not c.startswith('_'))}.")
+    else:
+        if args.label in {spec.name for spec in PRESETS["memory"][1]}:
+            raise ConfigurationError(f"{args.label} is a memory-preset label, but this graph has no such table.",
+                                     hint="Run 'grag memory adopt' first.")
+        if fields:
+            raise ConfigurationError("--title, --status and --scope need an existing table with those columns.",
+                                     hint="Run 'grag memory adopt' and use a preset label such as Decision.")
+        if args.text is None:
+            raise ConfigurationError("A new memory table needs the memory text.")
+        text_column = "text"
+        client.call("define_schema", DefineSchemaRequest(node_tables=[NodeTableSpec(
+            name=args.label, primary_key="id", searchable=True, properties=[PropertySpec(name="text")])]))
+    properties: dict[str, str] = ({text_column: args.text} if args.text is not None and text_column else {}) | fields
+    if not properties:
+        raise ConfigurationError("Nothing to save: give the memory text or --title/--status/--scope.")
+    key = args.id or str(uuid4())
+    track = args.track_history or args.reason is not None
+    result = client.call("upsert_nodes", UpsertNodesRequest(nodes=[UpsertNode(
+        label=args.label, key=key, properties=properties, source=args.source,
+        expected_revision=args.expected_revision or ("absent" if track else None),
+        evidence=EvidenceUpdate(reason=args.reason) if track else None,
+    )], operation_id=args.operation_id))
+    _print_mutation(result, client, args, make_node_id(args.label, key))
+
+
 def preset_lines(report: dict, target: str) -> list[str]:
     """Human summary of one preset adoption."""
     before = report.get("previous_version")
@@ -143,42 +189,7 @@ def graph_command(args: argparse.Namespace, cfg: GragConfig) -> int:
             )], operation_id=args.operation_id))
             _print_mutation(result, client, args, args.node_id)
         elif args.cmd == "remember":
-            spec = NodeTableSpec(
-                name=args.label,
-                primary_key="id",
-                searchable=True,
-                properties=[PropertySpec(name="text")],
-            )
-            schema = client.call("describe_schema")
-            existing = next(
-                (t for t in schema["node_tables"] if t["name"] == args.label), None
-            )
-            if existing and (
-                not any(
-                    p["name"] == "id" and p["is_primary_key"] and p["type"] == "STRING"
-                    for p in existing["properties"]
-                )
-                or not any(
-                    p["name"] == "text" and p["type"] == "STRING"
-                    for p in existing["properties"]
-                )
-            ):
-                raise ConfigurationError(
-                    f"{args.label} is not a text memory table with an id key.",
-                    hint="Choose another --label or use the existing schema through MCP.",
-                )
-            key = args.id or str(uuid4())
-            track = args.track_history or args.reason is not None
-            request = UpsertNodesRequest(nodes=[UpsertNode(
-                label=args.label, key=key, properties={"text": args.text}, source=args.source,
-                expected_revision=args.expected_revision or ("absent" if track else None),
-                evidence=EvidenceUpdate(reason=args.reason) if track else None,
-            )], operation_id=args.operation_id)
-            client.call("define_schema", DefineSchemaRequest(node_tables=[spec]))
-            result = client.call(
-                "upsert_nodes", request,
-            )
-            _print_mutation(result, client, args, make_node_id(args.label, key))
+            _remember(client, args)
         else:
             options = {
                 "hops": args.hops,

@@ -219,3 +219,24 @@ def test_new_memory_commands_use_existing_owner(graph, monkeypatch):
         node = run("inspect", "Memory:shared", "--json")["node"]
         assert "_expires_at" not in node and node["_review_state"] == "accepted"
         assert node["_evidence_state"] == "retracted"
+
+
+def test_remember_writes_and_corrects_preset_records(graph):
+    _, run = graph
+    missing = run("remember", "Keep retries at two", "--label", "Decision", "--id", "retry", success=False)
+    assert "grag memory adopt" in missing.err
+    run("memory", "adopt")
+    saved = run("remember", "Keep retries at two within 30 s.", "--label", "Decision", "--id", "retry", "--title", "Retry budget",
+                "--status", "accepted", "--scope", "router", "--track-history", "--source", "design review", "--json")
+    node = run("inspect", "Decision:retry", "--json")["node"]
+    assert (node["body"], node["title"], node["status"], node["scope"]) == ("Keep retries at two within 30 s.", "Retry budget", "accepted", "router")
+    # A status-only correction keeps the text and records history.
+    revised = run("remember", "--label", "Decision", "--id", "retry", "--status", "superseded", "--reason", "new SLA",
+                  "--expected-revision", saved["revision"], "--json")
+    node = run("inspect", "Decision:retry", "--json")["node"]
+    assert node["status"] == "superseded" and node["body"] == "Keep retries at two within 30 s."
+    assert revised["history"]["Decision:retry"] == "recorded"
+    assert "need an existing table with those columns" in run("remember", "x", "--id", "m1", "--title", "t", success=False).err
+    run("remember", "plain note", "--id", "m1")
+    assert "no STRING column for: title" in run("remember", "--id", "m1", "--title", "t", success=False).err
+    assert "Nothing to save" in run("remember", "--label", "Decision", "--id", "retry", success=False).err

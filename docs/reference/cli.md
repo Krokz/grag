@@ -25,7 +25,8 @@ These commands use the same database resolution and owner routing as ingestion:
 
 | Command/option | Default | Behavior |
 |---|---|---|
-| `remember TEXT` | `Memory` label | Saves text in a compatible `id,text` memory table. `--id` reuses a key; omitted IDs get a UUID. |
+| `remember [TEXT]` | `Memory` label | Saves text in a compatible `id,text` memory table, or as `body` on a table with a `body` column (such as the memory preset). `--id` reuses a key; omitted IDs get a UUID. Omitted fields keep their stored values, so a guarded update can change only `--status`. |
+| `remember --title T --status S --scope C` | unset | Writes those columns when the table declares them as STRING (the memory preset does). On a missing preset label (`Decision`, `Insight`, `Task`, `Question`), run `grag memory adopt` first. |
 | `remember --label NAME` / `--source SOURCE` | `Memory` / `grag remember` | Selects the table and provenance. |
 | `remember --expected-revision TOKEN` | unset | Guards an edit against the revision returned by an earlier read. |
 | `remember --track-history` / `--reason TEXT` | off / unset | Since 0.10.0: either enables correction history; create-only without an explicit revision guard. |
