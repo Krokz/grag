@@ -42,6 +42,8 @@ def test_push_init_writes_hooks_rule_and_briefs_without_mcp(project, capsys):
     assert not (root / ".mcp.json").exists() and not (root / ".claude/skills").exists()
     block = (root / "CLAUDE.md").read_text()
     assert "push delivery" in block and "grag remember" in block
+    # Agents learn to read history and to keep grag commands standalone, so allow rules match them.
+    assert "grag inspect <Label:key> --history" in block and "as its own shell command" in block
     assert "/brief/" in (root / ".grag/.gitignore").read_text()
     assert (root / ".grag/brief/INDEX.md").exists()
     # Cursor too, keeping the user's own hook; repeat runs change nothing.
@@ -50,7 +52,9 @@ def test_push_init_writes_hooks_rule_and_briefs_without_mcp(project, capsys):
     hooks = json.loads((root / ".cursor/hooks.json").read_text())
     assert hooks["hooks"]["stop"] == [{"command": "./notify.sh"}]
     assert all("brief hook cursor" in hooks["hooks"][e][0]["command"] for e in ("sessionStart", "beforeSubmitPrompt", "postToolUse"))
-    assert "alwaysApply: true" in (root / ".cursor/rules/grag-memory.mdc").read_text()
+    rule = (root / ".cursor/rules/grag-memory.mdc").read_text()
+    assert "alwaysApply: true" in rule  # Cursor gets the same write guide as CLAUDE.md
+    assert "grag remember" in rule and "--history" in rule and "as its own shell command" in rule
     before = (root / ".cursor/hooks.json").read_text()
     assert main(cursor_args) == 0 and (root / ".cursor/hooks.json").read_text() == before
 

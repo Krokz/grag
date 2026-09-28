@@ -221,7 +221,8 @@ def prompt_brief(client: GraphClient, prompt: str, *, cwd: str | None = None,
     anchors = _anchors(client, [n["id"] for n in chosen])
     checked = _now()
     parts = [("Saved project memory matching this request (grag). To correct a record, write it back with its "
-              "revision as the guard: `grag remember \"<text>\" --label <Label> --id <key> --expected-revision <revision>` "
+              "revision as the guard, as its own shell command: "
+              "`grag remember \"<text>\" --label <Label> --id <key> --expected-revision <revision>` "
               "(or upsert_nodes with expected_revision).\n")]
     shown: dict[str, str] = {}
     for node in chosen:

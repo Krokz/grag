@@ -684,10 +684,26 @@ def _hooks_op(path: Path, harness: str, db_path: Path | None) -> WriteOp | None:
     return WriteOp(path, content, before)
 
 
+# How push-delivery agents write and read memory; shared by the CLAUDE.md block and the Cursor rule.
+_PUSH_WRITE_GUIDE = (
+    "Save a decision, finding, task or open question a later session should know, with its "
+    "reason, scope, source and limits:  \n"
+    '`grag remember "<body>" --label Decision|Insight|Task|Question --id <slug> --title "<title>" '
+    '--scope "<scope>" --source "<discussion or file:line from the checkout root>" --track-history`  \n'
+    "Correct one with its key and revision (omit the text to change only `--status`):  \n"
+    '`grag remember "<body>" --label <Label> --id <key> --expected-revision <revision> --reason "<why>"`  \n'
+    "Read one with its correction history and the version the last correction replaced:  \n"
+    "`grag inspect <Label:key> --history`\n\n"
+    "Run each `grag` command as its own shell command, not joined with `;`, `&&`, a pipe or a "
+    "function definition, so permission rules recognize it.\n"
+)
+
+
 def _cursor_rule() -> str:
     from grag.brief import POINTER
 
-    return f"---\ndescription: Saved project memory from grag\nalwaysApply: true\n---\n{_RULE_MARKER}\n{POINTER}\n"
+    return (f"---\ndescription: Saved project memory from grag\nalwaysApply: true\n---\n{_RULE_MARKER}\n{POINTER}\n\n"
+            f"{_PUSH_WRITE_GUIDE}")
 
 
 def _rule_op(project_root: Path, *, remove: bool = False) -> WriteOp | DeleteOp | SkipOp | None:
@@ -708,12 +724,7 @@ def _push_md_block(db_path: Path) -> str:
         "Saved project memory that matches a request is added to your context automatically, "
         "with a freshness line: recheck any file it says changed before relying on the note. "
         "The full list is `.grag/brief/INDEX.md`.\n\n"
-        "Save a decision, finding, task or open question a later session should know, with its "
-        "reason, scope, source and limits:  \n"
-        '`grag remember "<body>" --label Decision|Insight|Task|Question --id <slug> --title "<title>" '
-        '--scope "<scope>" --source "<discussion or file:line>" --track-history`  \n'
-        "Correct one with its key and revision (omit the text to change only `--status`):  \n"
-        '`grag remember "<body>" --label <Label> --id <key> --expected-revision <revision> --reason "<why>"`  \n'
+        f"{_PUSH_WRITE_GUIDE}\n"
         f"Database: `{db_path.resolve()}`\n"
         f"{_BLOCK_END}"
     )
