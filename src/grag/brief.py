@@ -35,6 +35,8 @@ from grag.memory_view import MemoryListRequest
 
 MEMORY_LABELS = ("Decision", "Insight", "Task", "Question")
 HOOK_CHAR_LIMIT = 9_000  # Claude Code moves hook context over 10,000 characters to a file
+PROMPT_CHARS = 4_000  # a pasted log must not blow the query or stem budget; the request comes first
+PROMPT_WORDS = 300
 INDEX_LIMIT = 30
 
 # Gate candidate (a), frozen in audits/2026-09-24-push-brief-gate-protocol.md.
@@ -115,6 +117,7 @@ def select(client: GraphClient, prompt: str, labels: tuple[str, ...] = MEMORY_LA
     or with a title word pair the prompt repeats and no other title has. Words naming
     the checkout never count. Only the first qualifying candidate is chosen.
     """
+    prompt = prompt[:PROMPT_CHARS]
     reply = client.call("search_knowledge", SearchRequest(query=prompt, labels=list(labels), hops=0, top_k=TOP_K))
     ids = [s["node"]["id"] for s in reply.get("seeds", [])][:TOP_K]
     if not ids:
@@ -122,7 +125,13 @@ def select(client: GraphClient, prompt: str, labels: tuple[str, ...] = MEMORY_LA
     full = client.call("get_context", ContextRequest(node_ids=ids, hops=0, token_budget=32_768))
     by_id = {n["id"]: n for n in full["subgraph"]["nodes"]}
     seeds = [by_id[i] for i in ids if i in by_id]
-    prompt_seq = _words(prompt)
+    prompt_seq: list[str] = []
+    seen_words: set[str] = set()
+    for word in _words(prompt):  # keep order for word pairs, but bound the unique words sent for stemming
+        if word not in seen_words and len(seen_words) >= PROMPT_WORDS:
+            break
+        seen_words.add(word)
+        prompt_seq.append(word)
     title_seqs = [_words(str(n["properties"].get("title") or "")) for n in seeds]
     about_words = [set(_words(_about(n["properties"]))) for n in seeds]
     context = context_words(cwd)
@@ -207,8 +216,9 @@ def prompt_brief(client: GraphClient, prompt: str, *, cwd: str | None = None,
         return "", {}
     anchors = _anchors(client, [n["id"] for n in chosen])
     checked = _now()
-    parts = [("Saved project memory matching this request (grag). Correct a record with upsert_nodes "
-              "and its revision as expected_revision.\n")]
+    parts = [("Saved project memory matching this request (grag). To correct a record, write it back with its "
+              "revision as the guard: `grag remember \"<text>\" --label <Label> --id <key> --expected-revision <revision>` "
+              "(or upsert_nodes with expected_revision).\n")]
     shown: dict[str, str] = {}
     for node in chosen:
         text = render_record(node, anchors.get(node["id"]), live=True, checked_at=checked)
@@ -282,18 +292,29 @@ def _session_state(session_id: str) -> Path:
     return Path(tempfile.gettempdir()) / "grag-brief" / f"{digest}.json"
 
 
-def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0) -> str:
-    """Claude Code SessionStart/UserPromptSubmit adapter. Never raises."""
+def _owner_running(config: GragConfig) -> bool:
+    """A server already owns the selected graph (or a remote server is configured)."""
+    if config.server_url:
+        return True
+    from grag.admin import find_server
+
+    db = config.db_path.expanduser().resolve()
+    return bool(find_server(db) or find_server(db.parent))
+
+
+def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0, owner_only: bool = True) -> str:
+    """Claude Code SessionStart/UserPromptSubmit adapter. Never raises.
+
+    Owner-only by default: without a running server the hook stays silent instead of
+    opening the database itself (slow with local embeddings, and it would write).
+    """
     try:
         event = json.loads(raw)
         name = event.get("hook_event_name")
         if name not in ("SessionStart", "UserPromptSubmit"):
             return ""
-        from grag.admin import find_server
-
-        db = config.db_path.expanduser().resolve()
-        if not config.server_url and not db.exists() and not find_server(db.parent):
-            return ""  # never create a database from a hook
+        if owner_only and not _owner_running(config):
+            return ""
         with GraphClient(config, timeout=timeout) as client:
             if name == "SessionStart":
                 # A new, cleared or compacted context no longer holds earlier injections.

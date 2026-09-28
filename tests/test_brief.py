@@ -48,7 +48,7 @@ def graph(tmp_path, monkeypatch):
 
 def _hook(config, prompt, session="s1"):
     raw = brief.hook_claude(json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": session,
-                                        "prompt": prompt, "cwd": "."}), config)
+                                        "prompt": prompt, "cwd": "."}), config, owner_only=False)
     return json.loads(raw)["hookSpecificOutput"]["additionalContext"] if raw else ""
 
 
@@ -68,7 +68,8 @@ def test_hook_injects_live_freshness_once_per_revision(graph):
     assert "`Decision:retry-budget` · revision `" in text and "Two retries" in text
     assert "checked now" in text and "none of 1 cited files changed" in text
     assert _hook(config, prompt) == ""  # already shown in this session
-    brief.hook_claude(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "compact"}), config)
+    brief.hook_claude(json.dumps({"hook_event_name": "SessionStart", "session_id": "s1", "source": "compact"}), config,
+                      owner_only=False)
     assert "Two retries" in _hook(config, prompt)  # compaction dropped the earlier injection
     cited["retry-budget"].write_text("# retry-budget v2\n")
     fresh = _hook(config, prompt, session="s2")
@@ -78,7 +79,7 @@ def test_hook_injects_live_freshness_once_per_revision(graph):
 
 def test_session_start_lists_the_index(graph):
     config, _ = graph
-    raw = brief.hook_claude(json.dumps({"hook_event_name": "SessionStart", "source": "startup"}), config)
+    raw = brief.hook_claude(json.dumps({"hook_event_name": "SessionStart", "source": "startup"}), config, owner_only=False)
     text = json.loads(raw)["hookSpecificOutput"]["additionalContext"]
     assert text.count("\n- `Decision:") == 3 and len(text.encode()) < 1500
 
@@ -117,3 +118,18 @@ def test_words_naming_the_checkout_never_select_a_record(graph, tmp_path):
     with GraphClient(config) as client:
         assert [n["id"] for n in brief.select(client, prompt)[0]] == ["Decision:retry-budget"]
         assert brief.select(client, prompt, cwd=str(project))[0] == []
+
+
+def test_hook_is_owner_only_and_never_opens_the_database(graph):
+    config, _ = graph
+    files = {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in config.db_path.parent.glob(config.db_path.name + "*")}
+    event = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "o", "prompt": "router retry budget and deadline"})
+    assert brief.hook_claude(event, config) == ""  # no server owns the graph
+    assert {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in config.db_path.parent.glob(config.db_path.name + "*")} == files
+
+
+def test_long_prompts_are_capped_but_still_select(graph):
+    config, _ = graph
+    prompt = "Remind me how the router retry budget and deadline work for slow upstream calls.\n" + "log line 42 ok\n" * 3000
+    assert len(prompt) > 40_000
+    assert "Two retries" in _hook(config, prompt)
