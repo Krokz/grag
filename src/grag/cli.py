@@ -1047,6 +1047,15 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
         print(summary)
 
     if push:
+        from grag.project import user_mcp_registrations
+
+        for harness, config_path, selected in user_mcp_registrations(clients):
+            other = selected and Path(selected).expanduser().resolve() != db_path.resolve()
+            print(f"Warning: {config_path} registers grag MCP for all {harness} projects"
+                  + (f" (database {selected})" if other else "")
+                  + ". In a push project nothing overrides it, so agents may still call it"
+                  + (" and query that other database" if other else "")
+                  + ". Remove that entry if you want push delivery only.")
         hooked = [c for c in clients if c in ("claude", "cursor")]
         others = [c for c in clients if c not in ("claude", "cursor")]
         print(

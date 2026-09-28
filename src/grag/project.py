@@ -719,6 +719,25 @@ def _push_md_block(db_path: Path) -> str:
     )
 
 
+def user_mcp_registrations(clients: list[str]) -> list[tuple[str, Path, str | None]]:
+    """User-level grag MCP registrations that nothing overrides once a project uses push
+    delivery: (client, config path, the database it selects, if stated)."""
+    locations = {"cursor": Path.home() / ".cursor" / "mcp.json", "claude": Path.home() / ".claude.json"}
+    found = []
+    for client in clients:
+        path = locations.get(client)
+        if path is None:
+            continue
+        try:
+            entry = json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {}).get("grag")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(entry, dict):
+            args = [str(a) for a in entry.get("args", [])]
+            found.append((client, path, args[args.index("--db") + 1] if "--db" in args[:-1] else None))
+    return found
+
+
 def plan_push_ops(clients: list[str], project_root: Path, db_path: Path, *, claude_md: bool = True) -> list[WriteOp | DeleteOp | SkipOp]:
     """Hooks for Claude Code and Cursor, the Cursor rule and the push CLAUDE.md block.
     Other harnesses use the files layer only. (identity_ops ignores `.grag/brief/`.)"""

@@ -68,3 +68,13 @@ def test_remove_drops_only_grag_hooks(project):
 
 def test_push_refuses_remote_servers(project):
     assert main(["init", "--delivery", "push", "--server-url", "https://grag.example.com"]) == 1
+
+
+def test_push_warns_about_user_level_mcp_registrations(project, capsys, tmp_path):
+    _, db = project
+    user = tmp_path / "home" / ".cursor"
+    user.mkdir(parents=True)
+    (user / "mcp.json").write_text(json.dumps({"mcpServers": {"grag": {"command": "grag", "args": ["--db", str(tmp_path / "other.lbdb"), "mcp"]}}}))
+    assert main(["--db", str(db), "init", "--client", "cursor", "--no-verify", "--delivery", "push"]) == 0
+    out = capsys.readouterr().out
+    assert "registers grag MCP for all cursor projects" in out and "query that other database" in out
