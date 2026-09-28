@@ -129,7 +129,8 @@ def _record(engine: Engine, identity: str, sequence: int, value: dict,
     )
 
 
-def after_update(engine: Engine, node: UpsertNode, pk: str, prepared: dict | None) -> None:
+def after_update(engine: Engine, node: UpsertNode, pk: str, prepared: dict | None,
+                 *, anchor_roots: list[str] | None = None) -> None:
     if prepared is None:
         return
     tracked = prepared["tracked"]
@@ -156,7 +157,7 @@ def after_update(engine: Engine, node: UpsertNode, pk: str, prepared: dict | Non
     from grag.core.source_anchors import ANCHOR_PROP, anchor_sources, claim_changed
 
     if claim_changed(prepared["previous"], current):
-        anchors = anchor_sources(current.get("_source"), sorted(index_records(engine)))
+        anchors = anchor_sources(current.get("_source"), sorted(index_records(engine)), anchor_roots or [])
         if anchors != current.get(ANCHOR_PROP):
             assignments[ANCHOR_PROP] = anchors
     if assignments:

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from grag.core.mutate import define_schema, upsert_nodes
 from grag.core.source_anchors import anchor_sources, changed_sources, cited_paths
 from grag.core.types import (
@@ -150,3 +152,35 @@ def test_status_only_updates_keep_pending_changes(engine, tmp_path):
     upsert_nodes(engine, engine.config, UpsertNodesRequest(nodes=[UpsertNode(
         label="Decision", key="retry", properties={"status": "done"}, expected_revision=read()["_revision"])]))
     assert read()["_source_changed"] == [str(cited)]
+
+
+def test_writer_checkout_anchors_relative_citations_without_a_code_index(engine, tmp_path):
+    _setup(engine)
+    checkout = tmp_path / "checkout"
+    (checkout / "svc").mkdir(parents=True)
+    (checkout / "svc" / "usage.py").write_text("logical = uncached + cache_read\n")
+    (tmp_path / "svc").mkdir()
+    (tmp_path / "svc" / "usage.py").write_text("an unrelated file above the checkout\n")
+    source = "discussion 2026-09-29; svc/usage.py:80"
+    assert anchor_sources(source, []) is None  # no code index: nothing to resolve against
+    # The checkout is used exactly (no ancestors) and before registered code roots.
+    encoded = anchor_sources(source, [str(tmp_path / "other")], [str(checkout)])
+    assert json.loads(encoded)[0][1] == str((checkout / "svc" / "usage.py").resolve())
+
+    def save(key, operation_id, roots):
+        return upsert_nodes(engine, engine.config, UpsertNodesRequest(nodes=[UpsertNode(
+            label="Decision", key=key, properties={"body": "Input counts cache buckets."}, source=source,
+            expected_revision="absent", evidence=EvidenceUpdate())], operation_id=operation_id, anchor_roots=roots))
+
+    first = save("usage", "op-1", [str(checkout)])
+    stored = engine.execute("MATCH (n:Decision {id:'usage'}) RETURN n._source_files").rows[0][0]
+    assert json.loads(stored)[0][0] == "svc/usage.py"
+    # The checkout is resolution context, not payload: a retry from elsewhere replays.
+    assert save("usage", "op-1", [str(tmp_path)]).revisions == first.revisions
+    (checkout / "svc" / "usage.py").write_text("logical = uncached\n")
+    assert _search(engine).seeds[0].node.properties["_source_changed"] == ["svc/usage.py"]
+
+
+def test_anchor_roots_must_be_absolute():
+    with pytest.raises(ValueError, match="absolute"):
+        UpsertNodesRequest(nodes=[], anchor_roots=["relative/checkout"])

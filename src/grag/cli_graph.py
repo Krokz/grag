@@ -24,6 +24,7 @@ from grag.core.types import (
     make_node_id,
     split_node_id,
 )
+from grag.project_identity import project_root
 
 
 def _node_schema(client: GraphClient, node_id: str) -> tuple[str, str, str]:
@@ -164,7 +165,7 @@ def _remember(client: GraphClient, args: argparse.Namespace) -> None:
         label=args.label, key=key, properties=properties, source=source,
         expected_revision=args.expected_revision or ("absent" if track else None),
         evidence=EvidenceUpdate(reason=args.reason) if track else None,
-    )], operation_id=args.operation_id))
+    )], operation_id=args.operation_id, anchor_roots=[str(project_root())]))
     _print_mutation(result, client, args, make_node_id(args.label, key))
     from grag.brief import resync
 

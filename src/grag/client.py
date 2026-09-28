@@ -170,6 +170,8 @@ class GraphClient:
         method, path = _ROUTES[operation]
         payload = req.model_dump(mode="json") if req is not None else {}
         if isinstance(req, UpsertNodesRequest):
+            if not req.anchor_roots or self.capabilities.get("anchor_roots", 0) < 1:
+                payload.pop("anchor_roots")  # an older owner rejects the field; anchoring is best effort
             # Evidence is a patch: omitted fields preserve stored values, while
             # explicit null clears selected fields. Do not serialize its defaults
             # as null (state/review reject null; expiry/pointers would be erased).

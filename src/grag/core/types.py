@@ -60,6 +60,7 @@ Storage conventions:
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import PurePath
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -306,6 +307,15 @@ class UpsertNodesRequest(BaseModel):
     nodes: list[UpsertNode]
     edges: list[UpsertEdge] = Field(default_factory=list)
     operation_id: str | None = Field(default=None, min_length=1, max_length=128, strict=True)
+    # The writer's checkout, so checkout-relative citations in a source anchor without a
+    # code index. Resolution context only: never stored, and not part of a retry's identity.
+    anchor_roots: list[str] = Field(default_factory=list, max_length=4)
+
+    @model_validator(mode="after")
+    def _absolute_roots(self) -> UpsertNodesRequest:
+        if any(len(root) > 4096 or not PurePath(root).is_absolute() for root in self.anchor_roots):
+            raise ValueError("anchor_roots must be absolute paths")
+        return self
 
 
 class UpsertEdgesRequest(BaseModel):

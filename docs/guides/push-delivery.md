@@ -49,7 +49,9 @@ grag remember --label Decision --id retry-budget --status superseded \
 
 Each pushed note shows its `Label:key` and revision, so a correction needs no read
 first. An update without `--source` keeps the stored source, and with it the cited-file
-checks.
+checks. Cite files by path from the checkout root (for example `billing/retry.py:12`);
+`grag remember` resolves them against the checkout it runs in. Records saved before
+this took effect get their checks on their next text or source correction.
 
 ## Remove it
 

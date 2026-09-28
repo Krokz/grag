@@ -99,6 +99,8 @@ Memory freshness is not established by code freshness alone.
 
 When a history-tracked record's `source` cites files (absolute paths, or paths
 under a registered code root), grag stores their content hashes at write time.
+`grag remember` also resolves paths relative to the checkout it runs in, so a
+project without a code index still gets these checks; MCP writes don't yet.
 Ordinary `search_knowledge` and `get_context` reads then add `_source_changed`,
 listing cited files whose content changed or went missing since the record was
 last written. The text reply states it as a sentence on the record's line:

@@ -1,10 +1,10 @@
 """Content anchors for the files a memory record cites, checked again on reads.
 
 A tracked write resolves file citations in the record's source (absolute paths, or
-paths below a registered code root or its near ancestors) and stores each file's
-content hash. Ordinary reads compare the current content and report cited files that
-changed or went missing. Only cited files are checked: an unchanged anchor never
-proves the claim is current, and changes in other files go unseen.
+paths below the writer's checkout, a registered code root or its near ancestors) and
+stores each file's content hash. Ordinary reads compare the current content and report
+cited files that changed or went missing. Only cited files are checked: an unchanged
+anchor never proves the claim is current, and changes in other files go unseen.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -68,11 +69,16 @@ def search_roots(roots: list[str]) -> list[Path]:
     return ordered
 
 
-def anchor_sources(source: str | None, roots: list[str]) -> str | None:
-    """Encoded anchors for the files a source cites, or None when none resolve."""
+def anchor_sources(source: str | None, roots: list[str], checkouts: Sequence[str] = ()) -> str | None:
+    """Encoded anchors for the files a source cites, or None when none resolve.
+
+    Relative citations resolve against the writer's checkout first (exactly, no
+    ancestors), then against registered code roots and their near ancestors.
+    """
     if not source:
         return None
-    bases = search_roots(roots)
+    bases = [Path(root) for root in checkouts]
+    bases += [base for base in search_roots(roots) if base not in bases]
     anchors: list[list[str]] = []
     for token in cited_paths(source):
         cited = Path(token)

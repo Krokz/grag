@@ -235,7 +235,7 @@ def apply_mutation(
         digest = None
         if req.operation_id:
             try:
-                payload = req.model_dump(mode="json", exclude={"operation_id"})
+                payload = req.model_dump(mode="json", exclude={"operation_id", "anchor_roots"})
                 if isinstance(req, UpsertNodesRequest):
                     for node, item in zip(req.nodes, payload["nodes"], strict=True):
                         if node.evidence is None:
@@ -262,6 +262,7 @@ def apply_mutation(
         # to an ingest, Python validation errors must poison that transaction.
         with engine.atomic_writes():
             nodes, edges, targets, warnings = _prepare(engine, req)
+            roots = req.anchor_roots if isinstance(req, UpsertNodesRequest) else []
             from grag.core.evidence import after_update, before_update, finish_update
 
             pks = {k: v for k, v in _node_pks(engine).items() if v is not None} if nodes else {}
@@ -298,7 +299,7 @@ def apply_mutation(
                 else MutationSummary()
             )
             for node, prior in zip(nodes, prepared, strict=True):
-                after_update(engine, node, pks[node.label], prior)
+                after_update(engine, node, pks[node.label], prior, anchor_roots=roots)
             chain_steps: list[str] = []
             for node, prior in zip(nodes, prepared, strict=True):
                 finish_update(engine, node, pks[node.label], prior, chain_steps=chain_steps)

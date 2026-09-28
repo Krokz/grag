@@ -12,7 +12,7 @@ from grag import cli
 from grag.admin import ServerInfo
 from grag.api.main import create_app
 from grag.client import GraphClient
-from grag.config import GragConfig
+from grag.config import GragConfig, database_identity
 from grag.core.types import DefineSchemaRequest, QueryRequest, UpsertNodesRequest
 from grag.service import GragService
 
@@ -221,6 +221,37 @@ def test_new_memory_commands_use_existing_owner(graph, monkeypatch):
         assert node["_evidence_state"] == "retracted"
 
 
+def test_remember_anchors_checkout_relative_sources_and_spares_older_owners(graph, monkeypatch):
+    config, run = graph  # the fixture's cwd is the checkout
+    (config.db_path.parent / "svc").mkdir()
+    (config.db_path.parent / "svc" / "usage.py").write_text("logical = uncached + cache_read\n")
+    run("memory", "adopt")
+    run("remember", "Logical input includes cache reads.", "--label", "Decision", "--id", "usage",
+        "--source", "discussion; svc/usage.py:1", "--track-history")
+    (config.db_path.parent / "svc" / "usage.py").write_text("logical = uncached\n")
+    assert run("context", "Decision:usage", "--json")["subgraph"]["nodes"][0]["properties"]["_source_changed"] == ["svc/usage.py"]
+
+    sent = []
+
+    identity = database_identity(config.db_path)
+
+    class OldOwner:  # predates anchor_roots and rejects unknown request fields
+        def request(self, method, path, **kwargs):
+            sent.append(kwargs.get("json"))
+            body = ({"status": "ok", "server_id": identity, "capabilities": {"memory_preset": 1}}
+                    if path == "/api/health" else {"nodes": 1})
+            return type("Response", (), {"status_code": 200, "json": lambda self: body})()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("grag.admin.find_server", lambda db: ServerInfo(8471, "0.13.0", True, None))
+    monkeypatch.setattr("grag.client.httpx2.Client", lambda **kw: OldOwner())
+    with GraphClient(config) as client:
+        client.call("upsert_nodes", UpsertNodesRequest(nodes=[], anchor_roots=[str(config.db_path.parent)]))
+    assert "anchor_roots" not in sent[-1]
+
+
 def test_remember_writes_and_corrects_preset_records(graph):
     _, run = graph
     missing = run("remember", "Keep retries at two", "--label", "Decision", "--id", "retry", success=False)
@@ -280,5 +311,10 @@ def test_remember_refreshes_push_briefs(graph):
     brief_dir = config.db_path.parent / ".grag" / "brief"  # the fixture's cwd is the database folder
     brief_dir.mkdir(parents=True)
     run("memory", "adopt")
-    run("remember", "Keep retries at two.", "--label", "Decision", "--id", "retry", "--title", "Retry budget")
+    (config.db_path.parent / "retry.py").write_text("MAX_RETRIES = 2\n")
+    run("remember", "Keep retries at two.", "--label", "Decision", "--id", "retry", "--title", "Retry budget",
+        "--source", "design review; retry.py:1", "--track-history")
     assert "Decision:retry" in (brief_dir / "INDEX.md").read_text()
+    # A checkout-relative citation anchors, so the rendered note carries a freshness check.
+    note = "".join(path.read_text() for path in brief_dir.rglob("*.md") if path.name != "INDEX.md")
+    assert "none of 1 cited files changed since saved" in note
