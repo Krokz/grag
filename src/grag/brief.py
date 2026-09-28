@@ -22,7 +22,10 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -339,9 +342,154 @@ def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0, owner_onl
         return ""
 
 
+CURSOR_RULE = f"""---
+description: Saved project memory from grag
+alwaysApply: true
+---
+{POINTER}
+"""
+
+
+def _cursor_state(conversation_id: str) -> Path:
+    digest = hashlib.sha256(("cursor:" + conversation_id).encode()).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / "grag-brief" / f"{digest}.json"
+
+
+def _latest_user_query(transcript_path: Any) -> str:
+    """The newest user prompt in a Cursor agent transcript (JSONL), or ''."""
+    try:
+        path = Path(str(transcript_path))
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - 256_000))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except (OSError, ValueError):
+        return ""
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if entry.get("role") != "user":
+            continue
+        content = (entry.get("message") or {}).get("content")
+        text = content if isinstance(content, str) else " ".join(
+            b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text")
+        match = re.search(r"<user_query>\s*(.*?)\s*</user_query>", text, re.DOTALL)
+        return (match.group(1) if match else text).strip()
+    return ""
+
+
+@contextmanager
+def _locked(state: Path, wait: float = 3.0) -> Iterator[None]:
+    """Serialize hooks that share one state file (Cursor runs tool calls, and their
+    hooks, in parallel). An exclusive lock file works on every platform; a stale one
+    left by a killed hook expires after ten seconds."""
+    lock = state.with_suffix(".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            with suppress(OSError):
+                if time.time() - lock.stat().st_mtime > 10:
+                    lock.unlink()
+                    continue
+            if time.monotonic() > deadline:
+                raise TimeoutError("hook state is locked") from None
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _cursor_post_tool(event: dict, state: Path, config: GragConfig, *, timeout: float, owner_only: bool) -> str:
+    """Deliver the note for this prompt on its first tool call: a note queued by
+    beforeSubmitPrompt, or else one selected from the transcript's newest user query."""
+    with _locked(state):
+        return _cursor_post_tool_locked(event, state, config, timeout=timeout, owner_only=owner_only)
+
+
+def _cursor_post_tool_locked(event: dict, state: Path, config: GragConfig, *, timeout: float, owner_only: bool) -> str:
+    try:
+        saved = json.loads(state.read_text())
+    except (OSError, ValueError):
+        saved = {}
+    generation = event.get("generation_id")
+    handled = saved.setdefault("handled", [])
+    if generation and generation in handled:
+        return "{}"
+    handled.append(generation)
+    del handled[:-50]
+    text, shown = "", {}
+    pending = saved.get("pending")
+    if pending and pending.get("generation_id") in (None, generation):
+        del saved["pending"]
+        text, shown = pending["text"], pending["shown"]
+    else:
+        prompt = _latest_user_query(event.get("transcript_path"))
+        if prompt and (not owner_only or _owner_running(config)):
+            roots = event.get("workspace_roots") or []
+            with GraphClient(config, timeout=timeout) as client:
+                text, shown = prompt_brief(client, prompt, cwd=roots[0] if roots else None, seen=saved.get("seen", {}))
+    saved.setdefault("seen", {}).update(shown)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps(saved))
+    return json.dumps({"additional_context": text}) if shown else "{}"
+
+
+def hook_cursor(raw: str, config: GragConfig, *, timeout: float = 5.0, owner_only: bool = True) -> str:
+    """Cursor adapter. Never raises, and never blocks a prompt.
+
+    Cursor cannot add context to a submitted prompt, so the note is delivered after the
+    agent's first tool call for that prompt, once (postToolUse). It is queued early by
+    beforeSubmitPrompt where that hook fires (always answering continue=true); otherwise
+    postToolUse selects it from the transcript's newest user query, as the CLI never fires
+    beforeSubmitPrompt. sessionStart injects the index.
+    """
+    event: dict = {}
+    name = None
+    try:
+        event = json.loads(raw)
+        name = event.get("hook_event_name")
+        state = _cursor_state(str(event.get("conversation_id") or event.get("session_id") or ""))
+        if name == "postToolUse":
+            return _cursor_post_tool(event, state, config, timeout=timeout, owner_only=owner_only)
+        if name not in ("sessionStart", "beforeSubmitPrompt"):
+            return "{}"
+        if owner_only and not _owner_running(config):
+            return json.dumps({"continue": True}) if name == "beforeSubmitPrompt" else "{}"
+        roots = event.get("workspace_roots") or []
+        with GraphClient(config, timeout=timeout) as client:
+            if name == "sessionStart":
+                state.unlink(missing_ok=True)
+                text = session_brief(client)
+                return json.dumps({"additional_context": text}) if text else "{}"
+            try:
+                saved = json.loads(state.read_text())
+            except (OSError, ValueError):
+                saved = {}
+            text, shown = prompt_brief(client, str(event.get("prompt", "")), cwd=roots[0] if roots else None,
+                                       seen=saved.get("seen", {}))
+        if shown:
+            with _locked(state):
+                try:
+                    saved = json.loads(state.read_text())
+                except (OSError, ValueError):
+                    saved = {}
+                saved["pending"] = {"generation_id": event.get("generation_id"), "text": text, "shown": shown}
+                state.write_text(json.dumps(saved))
+        return json.dumps({"continue": True})
+    except Exception:  # noqa: BLE001 - a memory hook must never block the user's prompt
+        return json.dumps({"continue": True}) if name == "beforeSubmitPrompt" else "{}"
+
+
 def brief_command(args: Any, config: GragConfig) -> int:
     if args.brief_cmd == "hook":
-        sys.stdout.write(hook_claude(sys.stdin.read(), config))
+        adapter = hook_cursor if args.harness == "cursor" else hook_claude
+        sys.stdout.write(adapter(sys.stdin.read(), config))
         return 0
     with GraphClient(config) as client:
         if args.brief_cmd == "sync":

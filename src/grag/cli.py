@@ -269,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     brief_sync = brief_sub.add_parser("sync", help="write INDEX.md and one file per current memory record")
     brief_sync.add_argument("--out", default=".grag/brief", help="output directory (default: .grag/brief)")
     brief_hook = brief_sub.add_parser("hook", help="harness hook adapter: reads the event on stdin; never fails")
-    brief_hook.add_argument("harness", choices=["claude"])
+    brief_hook.add_argument("harness", choices=["claude", "cursor"])
     search = sub.add_parser("search", help="retrieve knowledge from the selected graph")
     search.add_argument("query")
     search.add_argument("--label", action="append", dest="labels")

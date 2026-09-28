@@ -139,3 +139,60 @@ def test_a_request_after_a_pasted_log_still_selects(graph):
     config, _ = graph
     prompt = "log line 42 ok\n" * 3000 + "Given that log, remind me how the router retry budget and deadline work for slow upstream calls."
     assert "Two retries" in _hook(config, prompt)
+
+
+def _cursor(config, event, **fields):
+    raw = brief.hook_cursor(json.dumps({"hook_event_name": event, "conversation_id": "c1", **fields}), config, owner_only=False)
+    return json.loads(raw)
+
+
+def test_cursor_queues_on_submit_and_delivers_once_after_the_first_tool(graph):
+    config, _ = graph
+    start = _cursor(config, "sessionStart", session_id="c1")
+    assert start["additional_context"].count("\n- `Decision:") == 3
+    prompt = "Remind me how the router retry budget and deadline work for slow upstream calls."
+    assert _cursor(config, "beforeSubmitPrompt", generation_id="g1", prompt=prompt) == {"continue": True}
+    assert _cursor(config, "postToolUse", generation_id="g0", tool_name="Read") == {}  # a different prompt's tool
+    delivered = _cursor(config, "postToolUse", generation_id="g1", tool_name="Read")
+    assert "Two retries" in delivered["additional_context"] and "checked now" in delivered["additional_context"]
+    assert _cursor(config, "postToolUse", generation_id="g1", tool_name="Grep") == {}  # once per prompt
+    assert _cursor(config, "beforeSubmitPrompt", generation_id="g2", prompt=prompt) == {"continue": True}
+    assert _cursor(config, "postToolUse", generation_id="g2", tool_name="Read") == {}  # already shown this conversation
+
+
+@pytest.mark.parametrize("raw", ["not json", json.dumps({"hook_event_name": "beforeSubmitPrompt", "prompt": "x"})])
+def test_cursor_never_blocks_a_prompt(tmp_path, monkeypatch, raw):
+    monkeypatch.setattr("grag.admin.find_server", lambda db: None)
+    config = GragConfig(db_path=tmp_path / "absent.lbdb")
+    out = json.loads(brief.hook_cursor(raw, config))
+    assert out in ({"continue": True}, {})
+    if "beforeSubmitPrompt" in raw:
+        assert out == {"continue": True}
+    assert not (tmp_path / "absent.lbdb").exists()
+
+
+def test_cursor_selects_from_the_transcript_when_submit_hooks_do_not_fire(graph, tmp_path):
+    config, _ = graph
+    transcript = tmp_path / "t.jsonl"
+    query = "Remind me how the router retry budget and deadline work for slow upstream calls."
+    transcript.write_text(json.dumps({"role": "user", "message": {"content": [{"type": "text",
+                          "text": f"<timestamp>now</timestamp>\n<user_query>\n{query}\n</user_query>"}]}}) + "\n")
+    first = _cursor(config, "postToolUse", generation_id="g9", tool_name="Grep", transcript_path=str(transcript))
+    assert "Two retries" in first["additional_context"]
+    assert _cursor(config, "postToolUse", generation_id="g9", tool_name="Read", transcript_path=str(transcript)) == {}
+
+
+def test_parallel_tool_hooks_deliver_the_note_once(graph):
+    import threading
+
+    config, _ = graph
+    prompt = "Remind me how the router retry budget and deadline work for slow upstream calls."
+    assert _cursor(config, "beforeSubmitPrompt", generation_id="gp", prompt=prompt) == {"continue": True}
+    outputs = []
+    workers = [threading.Thread(target=lambda: outputs.append(_cursor(config, "postToolUse", generation_id="gp", tool_name="Grep")))
+               for _ in range(6)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    assert sum(bool(o.get("additional_context")) for o in outputs) == 1
