@@ -235,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     remember.add_argument("--scope", help="scope (tables with a scope column)")
     remember.add_argument("--id", help="stable memory key (default: a new UUID)")
     remember.add_argument("--label", default="Memory")
-    remember.add_argument("--source", default="grag remember")
+    remember.add_argument("--source", help="provenance (default for a new memory: 'grag remember'; an update keeps the stored source)")
     remember.add_argument("--expected-revision", help="guard a revision of an existing memory")
     remember.add_argument("--track-history", action="store_true", help="retain correction history; creates only unless --expected-revision is supplied")
     remember.add_argument("--reason", help="reason for this edit (also enables history)")

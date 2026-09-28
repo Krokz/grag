@@ -235,6 +235,10 @@ def test_remember_writes_and_corrects_preset_records(graph):
                   "--expected-revision", saved["revision"], "--json")
     node = run("inspect", "Decision:retry", "--json")["node"]
     assert node["status"] == "superseded" and node["body"] == "Keep retries at two within 30 s."
+    assert node["_source"] == "design review"  # an update without --source keeps provenance
+    assert "needs --id" in run("remember", "--label", "Decision", "--status", "done", success=False).err
+    run("remember", "Default provenance", "--label", "Decision", "--id", "fresh")
+    assert run("inspect", "Decision:fresh", "--json")["node"]["_source"] == "grag remember"
     assert revised["history"]["Decision:retry"] == "recorded"
     assert "need an existing table with those columns" in run("remember", "x", "--id", "m1", "--title", "t", success=False).err
     run("remember", "plain note", "--id", "m1")

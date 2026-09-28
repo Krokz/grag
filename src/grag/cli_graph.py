@@ -83,6 +83,12 @@ def _print_mutation(result: dict, client: GraphClient, args: argparse.Namespace,
         print(f"Warning: {warning}")
 
 
+def _exists(client: GraphClient, label: str, key: str) -> bool:
+    quoted = "'" + key.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    rows = client.call("cypher_query", QueryRequest(cypher=f"MATCH (n:{label}) WHERE n.id = {quoted} RETURN count(n)"))["rows"]
+    return bool(rows and rows[0][0])
+
+
 def _remember(client: GraphClient, args: argparse.Namespace) -> None:
     """Save or correct one memory. Preset-style tables take the text as `body` plus optional
     title/status/scope; other tables use the `id,text` convention. Omitted fields keep their values."""
@@ -119,10 +125,15 @@ def _remember(client: GraphClient, args: argparse.Namespace) -> None:
     properties: dict[str, str] = ({text_column: args.text} if args.text is not None and text_column else {}) | fields
     if not properties:
         raise ConfigurationError("Nothing to save: give the memory text or --title/--status/--scope.")
+    if args.text is None and not args.id:
+        raise ConfigurationError("Updating fields without the memory text needs --id of the existing memory.")
     key = args.id or str(uuid4())
+    source = args.source
+    if source is None and not (existing and args.id and _exists(client, args.label, key)):
+        source = "grag remember"  # new memory; an update without --source keeps its provenance
     track = args.track_history or args.reason is not None
     result = client.call("upsert_nodes", UpsertNodesRequest(nodes=[UpsertNode(
-        label=args.label, key=key, properties=properties, source=args.source,
+        label=args.label, key=key, properties=properties, source=source,
         expected_revision=args.expected_revision or ("absent" if track else None),
         evidence=EvidenceUpdate(reason=args.reason) if track else None,
     )], operation_id=args.operation_id))
