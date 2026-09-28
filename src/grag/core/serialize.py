@@ -82,7 +82,7 @@ def _render_props(props: dict[str, Any], skip: set[str]) -> str:
 
 def _node_line(node: NodeRecord) -> str:
     line = node.id
-    skip = {PROVENANCE_SOURCE}
+    skip = {PROVENANCE_SOURCE, "_source_changed"}
     # The line already opens with the canonical 'Label:key' id; a primary-key
     # property repeating that exact key adds no information to the rendering.
     # The property itself stays in the subgraph and omission counts.
@@ -97,6 +97,11 @@ def _node_line(node: NodeRecord) -> str:
         if isinstance(source, str) and any(c in source for c in "\n\r\t[]"):
             source = _render_value(source)
         line += f" [source: {source}]"
+    changed = node.properties.get("_source_changed")
+    if changed:
+        # A sentence, not only a property: agents act on prose freshness far more reliably.
+        files = ", ".join(str(c) for c in changed) if isinstance(changed, list) else str(changed)
+        line += f" CHANGED SINCE SAVED (_source_changed): {files}. Recheck before relying on this record."
     return line
 
 

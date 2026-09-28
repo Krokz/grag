@@ -73,6 +73,7 @@ def test_tracked_record_reports_changed_cited_file_on_reads(engine, tmp_path):
     stale = _search(engine)
     assert stale.seeds[0].node.properties["_source_changed"] == [str(cited)]
     assert "_source_changed" in mcp_retrieval_text(stale)
+    assert f"CHANGED SINCE SAVED (_source_changed): {cited}. Recheck before relying on this record." in mcp_retrieval_text(stale)
     ctx = get_context(engine, engine.config, ContextRequest(node_ids=["Decision:usage"], hops=0))
     assert ctx.subgraph.nodes[0].properties["_source_changed"] == [str(cited)]
 
