@@ -133,3 +133,9 @@ def test_long_prompts_are_capped_but_still_select(graph):
     prompt = "Remind me how the router retry budget and deadline work for slow upstream calls.\n" + "log line 42 ok\n" * 3000
     assert len(prompt) > 40_000
     assert "Two retries" in _hook(config, prompt)
+
+
+def test_a_request_after_a_pasted_log_still_selects(graph):
+    config, _ = graph
+    prompt = "log line 42 ok\n" * 3000 + "Given that log, remind me how the router retry budget and deadline work for slow upstream calls."
+    assert "Two retries" in _hook(config, prompt)

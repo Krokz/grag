@@ -35,7 +35,7 @@ from grag.memory_view import MemoryListRequest
 
 MEMORY_LABELS = ("Decision", "Insight", "Task", "Question")
 HOOK_CHAR_LIMIT = 9_000  # Claude Code moves hook context over 10,000 characters to a file
-PROMPT_CHARS = 4_000  # a pasted log must not blow the query or stem budget; the request comes first
+PROMPT_CHARS = 4_000  # a pasted log must not blow the query or stem budget
 PROMPT_WORDS = 300
 INDEX_LIMIT = 30
 
@@ -117,7 +117,8 @@ def select(client: GraphClient, prompt: str, labels: tuple[str, ...] = MEMORY_LA
     or with a title word pair the prompt repeats and no other title has. Words naming
     the checkout never count. Only the first qualifying candidate is chosen.
     """
-    prompt = prompt[:PROMPT_CHARS]
+    if len(prompt) > PROMPT_CHARS:  # keep both ends: a request may precede or follow a pasted log
+        prompt = prompt[: PROMPT_CHARS // 2] + "\n" + prompt[-(PROMPT_CHARS // 2):]
     reply = client.call("search_knowledge", SearchRequest(query=prompt, labels=list(labels), hops=0, top_k=TOP_K))
     ids = [s["node"]["id"] for s in reply.get("seeds", [])][:TOP_K]
     if not ids:
