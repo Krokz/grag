@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from grag import cli
 from grag.admin import ServerInfo
 from grag.api.main import create_app
+from grag.cli_graph import _anchor_notice
 from grag.client import GraphClient
 from grag.config import GragConfig, database_identity
 from grag.core.types import DefineSchemaRequest, QueryRequest, UpsertNodesRequest
@@ -249,7 +250,9 @@ def test_remember_anchors_checkout_relative_sources_and_spares_older_owners(grap
     monkeypatch.setattr("grag.client.httpx2.Client", lambda **kw: OldOwner())
     with GraphClient(config) as client:
         client.call("upsert_nodes", UpsertNodesRequest(nodes=[], anchor_roots=[str(config.db_path.parent)]))
+        assert "restart it" in _anchor_notice(client).lower()  # the write still succeeded; say what was lost
     assert "anchor_roots" not in sent[-1]
+    assert _anchor_notice(type("InProcess", (), {"service": object(), "capabilities": {}})()) is None
 
 
 def test_remember_writes_and_corrects_preset_records(graph):

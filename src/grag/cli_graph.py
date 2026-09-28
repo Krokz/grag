@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -118,6 +119,15 @@ def _exists(client: GraphClient, label: str, key: str) -> bool:
     return bool(rows and rows[0][0])
 
 
+def _anchor_notice(client: GraphClient) -> str | None:
+    """Say so when a running owner predates checkout anchoring: the write succeeded, but
+    checkout-relative citations in its source were not anchored."""
+    if client.service is not None or client.capabilities.get("anchor_roots", 0) >= 1:
+        return None
+    return ("Note: the running grag server predates checkout anchoring, so file paths relative to this "
+            "checkout were not anchored. Restart it (grag stop, then grag start) to enable freshness checks for them.")
+
+
 def _remember(client: GraphClient, args: argparse.Namespace) -> None:
     """Save or correct one memory. Preset-style tables take the text as `body` plus optional
     title/status/scope; other tables use the `id,text` convention. Omitted fields keep their values."""
@@ -167,6 +177,9 @@ def _remember(client: GraphClient, args: argparse.Namespace) -> None:
         evidence=EvidenceUpdate(reason=args.reason) if track else None,
     )], operation_id=args.operation_id, anchor_roots=[str(project_root())]))
     _print_mutation(result, client, args, make_node_id(args.label, key))
+    notice = _anchor_notice(client)
+    if notice:
+        print(notice, file=sys.stderr)
     from grag.brief import resync
 
     resync(client, Path.cwd())  # keep push-delivery briefs current after a write
