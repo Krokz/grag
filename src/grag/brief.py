@@ -306,6 +306,47 @@ def _owner_running(config: GragConfig) -> bool:
     return bool(find_server(db) or find_server(db.parent))
 
 
+def brief_dir(start: Any) -> Path | None:
+    """The `.grag/brief` directory of the checkout containing `start`, if push delivery set one up."""
+    if not start:
+        return None
+    path = Path(str(start)).expanduser().resolve()
+    for candidate in [path, *path.parents][:12]:
+        if (candidate / ".grag" / "brief").is_dir():
+            return candidate / ".grag" / "brief"
+    return None
+
+
+def resync(client: GraphClient, start: Any) -> None:
+    """Re-render the checkout's brief files, if it has any. Best effort."""
+    target = brief_dir(start)
+    if target is not None:
+        with suppress(Exception):
+            sync(client, target)
+
+
+def _start_owner(config: GragConfig, cooldown: float = 60.0) -> None:
+    """Launch the graph owner in the background, at most once a minute per database.
+
+    Never waits and never creates a database: a hook must not delay the prompt.
+    """
+    db = config.db_path.expanduser().resolve()
+    if config.server_url or not db.exists():
+        return
+    marker = Path(tempfile.gettempdir()) / "grag-brief" / f"start-{hashlib.sha256(str(db).encode()).hexdigest()[:16]}"
+    with suppress(OSError):
+        if time.time() - marker.stat().st_mtime < cooldown:
+            return
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    import subprocess
+
+    subprocess.Popen(  # noqa: S603 - fixed interpreter and grag's own CLI
+        [sys.executable, "-c", "import sys; from grag.cli import main; sys.exit(main(sys.argv[1:]))",
+         "--db", str(db), "start"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0, owner_only: bool = True) -> str:
     """Claude Code SessionStart/UserPromptSubmit adapter. Never raises.
 
@@ -318,11 +359,13 @@ def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0, owner_onl
         if name not in ("SessionStart", "UserPromptSubmit"):
             return ""
         if owner_only and not _owner_running(config):
+            _start_owner(config)
             return ""
         with GraphClient(config, timeout=timeout) as client:
             if name == "SessionStart":
                 # A new, cleared or compacted context no longer holds earlier injections.
                 _session_state(str(event.get("session_id", ""))).unlink(missing_ok=True)
+                resync(client, event.get("cwd"))
                 text = session_brief(client)
             else:
                 state = _session_state(str(event.get("session_id", "")))
@@ -430,7 +473,9 @@ def _cursor_post_tool_locked(event: dict, state: Path, config: GragConfig, *, ti
         text, shown = pending["text"], pending["shown"]
     else:
         prompt = _latest_user_query(event.get("transcript_path"))
-        if prompt and (not owner_only or _owner_running(config)):
+        if prompt and owner_only and not _owner_running(config):
+            _start_owner(config)
+        elif prompt:
             roots = event.get("workspace_roots") or []
             with GraphClient(config, timeout=timeout) as client:
                 text, shown = prompt_brief(client, prompt, cwd=roots[0] if roots else None, seen=saved.get("seen", {}))
@@ -460,11 +505,13 @@ def hook_cursor(raw: str, config: GragConfig, *, timeout: float = 5.0, owner_onl
         if name not in ("sessionStart", "beforeSubmitPrompt"):
             return "{}"
         if owner_only and not _owner_running(config):
+            _start_owner(config)
             return json.dumps({"continue": True}) if name == "beforeSubmitPrompt" else "{}"
         roots = event.get("workspace_roots") or []
         with GraphClient(config, timeout=timeout) as client:
             if name == "sessionStart":
                 state.unlink(missing_ok=True)
+                resync(client, roots[0] if roots else None)
                 text = session_brief(client)
                 return json.dumps({"additional_context": text}) if text else "{}"
             try:

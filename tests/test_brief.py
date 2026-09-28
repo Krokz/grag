@@ -34,6 +34,7 @@ def graph(tmp_path, monkeypatch):
     monkeypatch.setenv("GRAG_AUTO_REFRESH_CODE", "0")
     monkeypatch.setattr("grag.admin.find_server", lambda db: None)
     monkeypatch.setattr(brief.tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    monkeypatch.setattr(brief, "_start_owner", lambda config: None)  # never spawn a real server from tests
     config = GragConfig(db_path=tmp_path / "memory.lbdb", buffer_pool_size=128 * 1024**2)
     cited = {key: tmp_path / f"{key}.py" for key in RECORDS}
     with GraphClient(config) as client:
@@ -196,3 +197,27 @@ def test_parallel_tool_hooks_deliver_the_note_once(graph):
     for w in workers:
         w.join()
     assert sum(bool(o.get("additional_context")) for o in outputs) == 1
+
+
+def test_owner_launch_is_background_and_rate_limited(tmp_path, monkeypatch):
+    import subprocess
+
+    calls = []
+    monkeypatch.setattr(brief.tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **kw: calls.append((args, kw)))
+    brief._start_owner(GragConfig(db_path=tmp_path / "absent.lbdb"))
+    assert calls == []  # never creates a database
+    db = tmp_path / "memory.lbdb"
+    db.write_bytes(b"")
+    brief._start_owner(GragConfig(db_path=db))
+    brief._start_owner(GragConfig(db_path=db))
+    assert len(calls) == 1 and calls[0][0][-3:] == ["--db", str(db.resolve()), "start"] and calls[0][1]["start_new_session"]
+
+
+def test_session_start_resyncs_the_checkout_briefs(graph, tmp_path):
+    config, _ = graph
+    project = tmp_path / "repo"
+    (project / ".grag" / "brief").mkdir(parents=True)
+    brief.hook_claude(json.dumps({"hook_event_name": "SessionStart", "session_id": "r", "cwd": str(project / "src")}),
+                      config, owner_only=False)
+    assert (project / ".grag/brief/INDEX.md").read_text().count("Decision:") == 3

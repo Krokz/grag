@@ -138,6 +138,9 @@ def _remember(client: GraphClient, args: argparse.Namespace) -> None:
         evidence=EvidenceUpdate(reason=args.reason) if track else None,
     )], operation_id=args.operation_id))
     _print_mutation(result, client, args, make_node_id(args.label, key))
+    from grag.brief import resync
+
+    resync(client, Path.cwd())  # keep push-delivery briefs current after a write
 
 
 def preset_lines(report: dict, target: str) -> list[str]:

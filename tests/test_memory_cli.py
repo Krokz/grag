@@ -244,3 +244,12 @@ def test_remember_writes_and_corrects_preset_records(graph):
     run("remember", "plain note", "--id", "m1")
     assert "no STRING column for: title" in run("remember", "--id", "m1", "--title", "t", success=False).err
     assert "Nothing to save" in run("remember", "--label", "Decision", "--id", "retry", success=False).err
+
+
+def test_remember_refreshes_push_briefs(graph):
+    config, run = graph
+    brief_dir = config.db_path.parent / ".grag" / "brief"  # the fixture's cwd is the database folder
+    brief_dir.mkdir(parents=True)
+    run("memory", "adopt")
+    run("remember", "Keep retries at two.", "--label", "Decision", "--id", "retry", "--title", "Retry budget")
+    assert "Decision:retry" in (brief_dir / "INDEX.md").read_text()
