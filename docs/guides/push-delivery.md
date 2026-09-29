@@ -13,18 +13,23 @@ This sets up:
 
 | Piece | Where | What it does |
 |---|---|---|
-| Hooks | `.claude/settings.json` (Claude Code) and `.cursor/hooks.json` (Cursor) | At session start they inject the list of saved notes. For each prompt they inject the matching note, with a freshness line computed at that moment. |
+| Hooks | `.claude/settings.json` (Claude Code) and `.cursor/hooks.json` (Cursor) | At session start they inject the list of saved notes, or a one-line reminder to save while there are none. For each prompt they inject the matching note, with a freshness line computed at that moment. |
 | Rendered briefs | `.grag/brief/INDEX.md` plus one file per record | Refreshed at session start and after every `grag remember`. Local and gitignored. |
-| Pointer | a grag block in `CLAUDE.md`, and `.cursor/rules/grag-memory.mdc` | Tells the agent where the briefs are and how to save memory. |
+| Pointer | a grag block in `CLAUDE.md`, and `.cursor/rules/grag-memory.mdc` | Tells the agent where the briefs are and how to save memory, including a capture step: save a stated decision or a reusable finding before the final answer. |
 
 `init` also adopts the [memory preset](../reference/schema.md#optional-memory-preset)
 (Decision, Insight, Task, Question) and registers **no** MCP server or skill.
 
+A new project starts with no notes, so nothing is pushed until agents (or you) save
+something. Run `init` inside the project folder, never in your home folder: Claude
+Code also loads `CLAUDE.md` files from parent folders, and `init` warns when one of
+them has its own grag section.
+
 ## How it behaves
 
 - **Server:** hooks only read through a running grag server. If none is running,
-  the hook starts one in the background (at most once a minute) and stays silent;
-  memory arrives from the next prompt on. A hook never blocks a prompt, and never
+  the hook starts one in the background (at most once a minute); memory arrives
+  from the next prompt on. A hook never blocks a prompt, and never
   creates or opens the database itself.
 - **Selection:** grag searches memory, then a deterministic rule picks at most one
   note per prompt, or none when nothing clearly matches. Words that just name the
