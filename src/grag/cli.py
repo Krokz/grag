@@ -879,6 +879,12 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
     )
 
     project_root = find_root()
+    if project_root == Path.home().resolve():
+        raise ProjectConfigError(
+            "Your home folder is not a project: init here would edit your user-level skill folders "
+            "(~/.claude, ~/.cursor, ~/.agents) and a CLAUDE.md that every project under it loads. "
+            "Run grag init inside a project folder. To undo an earlier home setup, delete the grag "
+            "section of ~/CLAUDE.md and the grag entry of ~/.mcp.json.")
     if args.ingest_if_empty and (args.server_url or cfg.server_url or args.remove):
         raise ProjectConfigError("--ingest-if-empty needs a local checkout database and cannot be combined with --remove or a remote server.")
     push = args.delivery == "push"

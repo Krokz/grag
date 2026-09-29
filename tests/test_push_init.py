@@ -82,3 +82,18 @@ def test_push_warns_about_user_level_mcp_registrations(project, capsys, tmp_path
     assert main(["--db", str(db), "init", "--client", "cursor", "--no-verify", "--delivery", "push"]) == 0
     out = capsys.readouterr().out
     assert "registers grag MCP for all cursor projects" in out and "query that other database" in out
+
+
+def test_init_refuses_the_home_folder_and_subfolders_never_resolve_to_it(project, tmp_path, monkeypatch, capsys):
+    from grag.project_identity import project_root
+
+    home = tmp_path / "home"
+    (home / ".cursor").mkdir(parents=True)
+    (home / ".cursor/mcp.json").write_text('{"mcpServers": {}}')  # user-level config, not a project marker
+    (home / "notes").mkdir()
+    assert project_root(home / "notes") == home / "notes"
+    monkeypatch.chdir(home)
+    assert main(["--db", str(tmp_path / "home.lbdb"), "init", "--client", "claude", "--delivery", "push"]) != 0
+    assert "home folder is not a project" in capsys.readouterr().err
+    assert not (home / "CLAUDE.md").exists() and not (home / ".claude").exists()
+

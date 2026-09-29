@@ -198,12 +198,13 @@ def test_legacy_encoding_init_and_errors(tmp_path):
     project = tmp_path / "project-中文-🌍"
     project.mkdir()
     before = list(project.iterdir())
-    result = run_cli(project, "init", "--client", "claude", "--dry-run")
+    home = {"HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}  # init refuses a home folder as the project
+    result = run_cli(project, "init", "--client", "claude", "--dry-run", extra_env=home)
     assert result.returncode == 0, result.stderr
     assert b"UnicodeEncodeError" not in result.stdout + result.stderr
     assert list(project.iterdir()) == before
     (project / ".mcp.json").write_text("invalid")
-    result = run_cli(project, "init", "--client", "claude")
+    result = run_cli(project, "init", "--client", "claude", extra_env=home)
     assert result.returncode == 1
     assert b"UnicodeEncodeError" not in result.stderr
 

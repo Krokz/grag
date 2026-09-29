@@ -31,7 +31,12 @@ class ProjectIdentity:
 def project_root(start: Path | None = None) -> Path:
     start = (start or Path.cwd()).resolve()
     legacy_root = None
+    # The home folder holds user-level configuration (~/.cursor/mcp.json, ~/.grag): never
+    # mistake it for the project a subfolder belongs to.
+    home = Path.home().resolve()
     for directory in (start, *start.parents):
+        if directory == home and directory != start:
+            continue
         if (
             (directory / MANIFEST).exists()
             or (directory / MANIFEST).is_symlink()
