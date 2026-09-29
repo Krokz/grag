@@ -686,6 +686,9 @@ def _hooks_op(path: Path, harness: str, db_path: Path | None) -> WriteOp | None:
 
 # How push-delivery agents write and read memory; shared by the CLAUDE.md block and the Cursor rule.
 _PUSH_WRITE_GUIDE = (
+    "Capture step: when the user states a decision or you establish a reusable finding, save it before "
+    "your final answer unless the request is read-only. Check `.grag/brief/INDEX.md` first and correct "
+    "a matching record instead of adding a second one.\n\n"
     "Save a decision, finding, task or open question a later session should know, with its "
     "reason, scope, source and limits:  \n"
     '`grag remember "<body>" --label Decision|Insight|Task|Question --id <slug> --title "<title>" '

@@ -250,12 +250,18 @@ def render_index(items: list[dict], *, link: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
+CAPTURE = ("Save decisions and reusable findings with `grag remember` before your final answer; "
+           "the grag instructions show how.")
+EMPTY = f"No saved project memory yet (grag). {CAPTURE}\n"
+STARTING = f"Project memory (grag) is starting in the background; matching notes arrive with later prompts. {CAPTURE}\n"
+
+
 def session_brief(client: GraphClient) -> str:
     items = _index_items(client)
     if not items:
-        return ""
+        return EMPTY  # a new project gains nothing until something is saved
     return (render_index(items, link=False)
-            + "\nRelevant records are added to prompts automatically; the full list is in .grag/brief/INDEX.md.\n")
+            + f"\nRelevant records are added to prompts automatically; the full list is in .grag/brief/INDEX.md. {CAPTURE}\n")
 
 
 def _file_name(node_id: str) -> str:
@@ -326,6 +332,11 @@ def resync(client: GraphClient, start: Any) -> None:
             sync(client, target)
 
 
+def _startable(config: GragConfig) -> bool:
+    """True when a hook can start this database's owner (a local, existing database)."""
+    return not config.server_url and config.db_path is not None and Path(config.db_path).expanduser().exists()
+
+
 def _start_owner(config: GragConfig, cooldown: float = 60.0) -> None:
     """Launch the graph owner in the background, at most once a minute per database.
 
@@ -361,7 +372,9 @@ def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0, owner_onl
             return ""
         if owner_only and not _owner_running(config):
             _start_owner(config)
-            return ""
+            if name != "SessionStart" or not _startable(config):
+                return ""
+            return json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": STARTING}})
         with GraphClient(config, timeout=timeout) as client:
             if name == "SessionStart":
                 # A new, cleared or compacted context no longer holds earlier injections.
@@ -507,7 +520,9 @@ def hook_cursor(raw: str, config: GragConfig, *, timeout: float = 5.0, owner_onl
             return "{}"
         if owner_only and not _owner_running(config):
             _start_owner(config)
-            return json.dumps({"continue": True}) if name == "beforeSubmitPrompt" else "{}"
+            if name == "beforeSubmitPrompt":
+                return json.dumps({"continue": True})
+            return json.dumps({"additional_context": STARTING}) if _startable(config) else "{}"
         roots = event.get("workspace_roots") or []
         with GraphClient(config, timeout=timeout) as client:
             if name == "sessionStart":

@@ -83,6 +83,28 @@ def test_session_start_lists_the_index(graph):
     raw = brief.hook_claude(json.dumps({"hook_event_name": "SessionStart", "source": "startup"}), config, owner_only=False)
     text = json.loads(raw)["hookSpecificOutput"]["additionalContext"]
     assert text.count("\n- `Decision:") == 3 and len(text.encode()) < 1500
+    assert "grag remember" in text  # every session is reminded how to capture
+
+
+def test_session_start_breaks_the_cold_start(graph, tmp_path, monkeypatch):
+    config, _ = graph
+    start = json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "c"})
+    cursor_start = json.dumps({"hook_event_name": "sessionStart", "conversation_id": "c"})
+    # First session: the owner is not up yet, so say it is starting and how to save.
+    starting = json.loads(brief.hook_claude(start, config))["hookSpecificOutput"]["additionalContext"]
+    assert starting == brief.STARTING and "grag remember" in starting
+    assert json.loads(brief.hook_cursor(cursor_start, config))["additional_context"] == brief.STARTING
+    # Nothing to start: stay silent rather than promise memory.
+    missing = GragConfig(db_path=tmp_path / "absent.lbdb")
+    assert brief.hook_claude(start, missing) == "" and brief.hook_cursor(cursor_start, missing) == "{}"
+    assert brief.hook_claude(json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "x", "session_id": "c"}),
+                             config) == ""
+    # An empty project says so, instead of injecting nothing.
+    empty = GragConfig(db_path=tmp_path / "empty.lbdb")
+    with GraphClient(empty) as client:
+        client.call("define_schema", DefineSchemaRequest(preset="memory"))
+    raw = brief.hook_claude(start, empty, owner_only=False)
+    assert json.loads(raw)["hookSpecificOutput"]["additionalContext"] == brief.EMPTY
 
 
 def test_sync_writes_static_files_that_date_their_freshness(graph, tmp_path):
