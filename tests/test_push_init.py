@@ -97,3 +97,12 @@ def test_init_refuses_the_home_folder_and_subfolders_never_resolve_to_it(project
     assert "home folder is not a project" in capsys.readouterr().err
     assert not (home / "CLAUDE.md").exists() and not (home / ".claude").exists()
 
+
+def test_init_warns_about_a_parent_claude_md_grag_section(project, tmp_path, capsys):
+    root, db = project
+    (tmp_path / "CLAUDE.md").write_text("<!-- grag:start -->\n## grag\n\nDatabase: `/elsewhere/other.lbdb`\n<!-- grag:end -->\n")
+    assert main(["--db", str(db), "init", "--client", "claude", "--no-verify", "--delivery", "push"]) == 0
+    out = capsys.readouterr().out
+    assert f"Warning: {tmp_path / 'CLAUDE.md'} has its own grag section for /elsewhere/other.lbdb." in out
+    block = (root / "CLAUDE.md").read_text()
+    assert "Capture step:" in block and "before your final answer" in block

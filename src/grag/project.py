@@ -733,6 +733,22 @@ def _push_md_block(db_path: Path) -> str:
     )
 
 
+def parent_grag_sections(project_root: Path) -> list[tuple[Path, str | None]]:
+    """CLAUDE.md files above the project with their own grag section, and the database each
+    names. Claude Code loads parent CLAUDE.md files, so their grag instructions apply here too."""
+    found = []
+    for directory in project_root.resolve().parents:
+        path = directory / "CLAUDE.md"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if _BLOCK_START in text:
+            database = re.search(r"Database: `([^`]+)`", text)
+            found.append((path, database.group(1) if database else None))
+    return found
+
+
 def user_mcp_registrations(clients: list[str]) -> list[tuple[str, Path, str | None]]:
     """User-level grag MCP registrations that nothing overrides once a project uses push
     delivery: (client, config path, the database it selects, if stated)."""

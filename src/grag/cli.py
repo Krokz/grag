@@ -1020,6 +1020,13 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
     apply_ops(ops)
 
     print(f"Database: {server_url or db_path}")
+    from grag.project import parent_grag_sections
+
+    for path, named in parent_grag_sections(project_root):
+        suffix = f" for {named}" if named and Path(named).expanduser().resolve() != db_path.resolve() else ""
+        print(f"Warning: {path} has its own grag section{suffix}. Claude Code loads it in this project too, "
+              "so agents get two sets of grag instructions. Delete that section (between its grag markers) "
+              "unless you want both.")
     if mcp_ops and not args.no_verify:
         from grag.onboarding import verify_registrations
 
