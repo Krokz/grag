@@ -587,7 +587,7 @@ def plan_claude_md_op(
     server_db: str | None = None,
 ) -> WriteOp:
     """Build a write-op that inserts or replaces the grag block in CLAUDE.md."""
-    path = project_root / "CLAUDE.md"
+    path = claude_md_path(project_root)
     before = snapshot(path)
     block = _claude_md_block(db_path, port, server_url, server_db)
     if before.data is not None:
@@ -603,6 +603,21 @@ def plan_claude_md_op(
             new_text = text + sep + block + newline
         return WriteOp(path, new_text, before)
     return WriteOp(path, block + "\n", before)
+
+
+def claude_md_path(project_root: Path) -> Path:
+    """The file init edits for the project's CLAUDE.md.
+
+    A symlink to a Markdown file inside the project (CLAUDE.md -> AGENTS.md, so every
+    harness reads one file) is followed; any other link is returned as is, and
+    snapshot() refuses it, so a block is never appended to code or git internals.
+    """
+    path = project_root / "CLAUDE.md"
+    if not path.is_symlink():
+        return path
+    root, target = project_root.resolve(), path.resolve()
+    inside = target.is_relative_to(root) and ".git" not in target.relative_to(root).parts
+    return target if inside and target.suffix.casefold() == ".md" and target.is_file() else path
 
 
 def _block_span(path: Path, text: str) -> tuple[int, int] | None:
@@ -778,7 +793,7 @@ def plan_push_ops(clients: list[str], project_root: Path, db_path: Path, *, clau
         ops.append(_hooks_op(project_root / ".cursor" / "hooks.json", "cursor", db_path))
         ops.append(_rule_op(project_root))
     if claude_md:
-        path = project_root / "CLAUDE.md"
+        path = claude_md_path(project_root)
         op = plan_claude_md_op(project_root, db_path)
         block = _push_md_block(db_path)
         text = op.before.text
@@ -846,7 +861,7 @@ def plan_remove_ops(
 
 def plan_claude_md_removal(project_root: Path) -> WriteOp | None:
     """Strip the grag block from CLAUDE.md; None when there is nothing to strip."""
-    path = project_root / "CLAUDE.md"
+    path = claude_md_path(project_root)
     before = snapshot(path)
     if before.data is None:
         return None

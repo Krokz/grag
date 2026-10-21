@@ -106,3 +106,25 @@ def test_init_warns_about_a_parent_claude_md_grag_section(project, tmp_path, cap
     assert f"Warning: {tmp_path / 'CLAUDE.md'} has its own grag section for /elsewhere/other.lbdb." in out
     block = (root / "CLAUDE.md").read_text()
     assert "Capture step:" in block and "before your final answer" in block
+
+
+def test_init_follows_a_claude_md_symlink_inside_the_project(project, tmp_path):
+    root, db = project
+    (root / "AGENTS.md").write_text("# Agents\n")
+    (root / "CLAUDE.md").symlink_to("AGENTS.md")
+    args = ["--db", str(db), "init", "--client", "claude", "--no-verify"]
+    assert main([*args, "--delivery", "push"]) == 0
+    assert (root / "CLAUDE.md").is_symlink() and "push delivery" in (root / "AGENTS.md").read_text()
+    assert main([*args, "--remove"]) == 0
+    assert (root / "CLAUDE.md").is_symlink() and "grag" not in (root / "AGENTS.md").read_text()
+    # A link to code, or leaving the project, is still refused.
+    (root / "main.py").write_text("print()\n")
+    (root / "CLAUDE.md").unlink()
+    (root / "CLAUDE.md").symlink_to("main.py")
+    assert main([*args, "--delivery", "push"]) == 1 and (root / "main.py").read_text() == "print()\n"
+    outside = tmp_path / "elsewhere.md"
+    outside.write_text("mine\n")
+    (root / "CLAUDE.md").unlink()
+    (root / "CLAUDE.md").symlink_to(outside)
+    assert main([*args, "--delivery", "push"]) == 1 and outside.read_text() == "mine\n"
+
