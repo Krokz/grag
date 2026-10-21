@@ -11,6 +11,8 @@ from grag.config import GragConfig
 from grag.core.types import (
     DefineSchemaRequest,
     EvidenceUpdate,
+    NodeTableSpec,
+    PropertySpec,
     UpsertNode,
     UpsertNodesRequest,
 )
@@ -117,6 +119,41 @@ def test_sync_writes_static_files_that_date_their_freshness(graph, tmp_path):
     record = (tmp_path / "brief" / link).read_text()
     assert "later edits are not reflected" in record and "checked now" not in record
     assert "revision `" in record
+
+
+def test_records_written_before_the_preset_are_listed_selected_and_rendered(tmp_path, monkeypatch):
+    # An MCP-era graph keeps decisions as name/rationale/tradeoff; adopting the preset adds empty title/body.
+    monkeypatch.setenv("GRAG_EMBED_PROVIDER", "")
+    monkeypatch.setenv("GRAG_AUTO_REFRESH_CODE", "0")
+    monkeypatch.setattr("grag.admin.find_server", lambda db: None)
+    config = GragConfig(db_path=tmp_path / "legacy.lbdb", buffer_pool_size=128 * 1024**2)
+    with GraphClient(config) as client:
+        client.call("define_schema", DefineSchemaRequest(node_tables=[NodeTableSpec(
+            name="Decision", properties=[PropertySpec(name=p) for p in ("name", "rationale", "tradeoff")])]))
+        client.call("upsert_nodes", UpsertNodesRequest(nodes=[UpsertNode(
+            label="Decision", key="dec-durable-store", properties={
+                "name": "Chat transcripts persisted durably in DynamoDB",
+                "rationale": "The router writes every answered turn to a DynamoDB transcript table.",
+                "tradeoff": "One write per answered turn."})]))
+        assert [i["id"] for i in brief._index_items(client)] == ["Decision:dec-durable-store"]  # other labels absent
+        client.call("define_schema", DefineSchemaRequest(preset="memory"))
+        chosen, _ = brief.select(client, "Are chat transcripts persisted durably in DynamoDB?")
+        assert [n["id"] for n in chosen] == ["Decision:dec-durable-store"]
+        text = brief.render_record(chosen[0], None, live=True, checked_at="now")
+    assert text.startswith("## Chat transcripts persisted durably in DynamoDB\n")
+    assert "every answered turn to a DynamoDB" in text and "Tradeoff: One write per answered turn." in text
+    assert "Id: " not in text and "Name: " not in text
+
+
+def test_newer_nodes_in_other_tables_never_crowd_memory_out_of_the_index(graph, monkeypatch):
+    config, _ = graph
+    monkeypatch.setattr(brief, "INDEX_LIMIT", 3)
+    with GraphClient(config) as client:
+        client.call("define_schema", DefineSchemaRequest(node_tables=[NodeTableSpec(
+            name="Concept", properties=[PropertySpec(name="name")])]))
+        client.call("upsert_nodes", UpsertNodesRequest(nodes=[UpsertNode(
+            label="Concept", key=f"concept-{i}", properties={"name": f"Concept {i}"}) for i in range(5)]))
+        assert sorted(i["id"] for i in brief._index_items(client)) == sorted(f"Decision:{k}" for k in RECORDS)
 
 
 @pytest.mark.parametrize("raw", ["not json", "{}", json.dumps({"hook_event_name": "Stop"})])

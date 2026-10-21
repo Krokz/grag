@@ -31,6 +31,10 @@ SOURCE_LABELS = frozenset(
         "Chunk",
     }
 )
+# Property names that hold a memory's title and its prose, in order of preference.
+# Graphs written before the memory preset use name/rationale rather than title/body.
+TITLE_COLUMNS = ("title", "name", "heading")
+PROSE_COLUMNS = ("body", "summary", "text", "description", "content", "rationale")
 OPEN_STATUSES = (
     "open",
     "todo",
@@ -130,19 +134,8 @@ def list_memories(
                 for p, kind in columns.items()
                 if kind == "STRING" and not p.startswith("_") and p != "code_coverage"
             ]
-            title = [p for p in ("title", "name", "heading") if p in text_columns]
-            prose = [
-                p
-                for p in (
-                    "body",
-                    "summary",
-                    "text",
-                    "description",
-                    "content",
-                    "rationale",
-                )
-                if p in text_columns
-            ]
+            title = [p for p in TITLE_COLUMNS if p in text_columns]
+            prose = [p for p in PROSE_COLUMNS if p in text_columns]
 
             def summary(props: Sequence[str], fallback: str, length: int) -> str:
                 args = ", ".join([*(f"n.{p}" for p in props), fallback])

@@ -32,9 +32,10 @@ from typing import Any
 
 from grag.client import GraphClient
 from grag.config import GragConfig
+from grag.core.errors import GragError
 from grag.core.source_anchors import changed_sources
 from grag.core.types import ContextRequest, QueryRequest, SearchRequest, split_node_id
-from grag.memory_view import MemoryListRequest
+from grag.memory_view import PROSE_COLUMNS, TITLE_COLUMNS, MemoryListRequest
 
 MEMORY_LABELS = ("Decision", "Insight", "Task", "Question")
 HOOK_CHAR_LIMIT = 9_000  # Claude Code moves hook context over 10,000 characters to a file
@@ -82,8 +83,19 @@ def _stems(client: GraphClient, words: set[str]) -> dict[str, str]:
     return dict(rows)
 
 
+def _first(props: dict[str, Any], names: tuple[str, ...]) -> str | None:
+    """The first of `names` holding text, so records written before the memory preset
+    (name/rationale rather than title/body) read like preset ones."""
+    return next((p for p in names if isinstance(props.get(p), str) and props[p].strip()), None)
+
+
+def _title(props: dict[str, Any]) -> str:
+    name = _first(props, TITLE_COLUMNS)
+    return props[name].strip() if name else ""
+
+
 def _about(props: dict[str, Any]) -> str:
-    return " ".join(str(props.get(p) or "") for p in ("title", "scope"))
+    return " ".join((_title(props), str(props.get("scope") or "")))
 
 
 def context_words(cwd: str | None) -> set[str]:
@@ -136,7 +148,7 @@ def select(client: GraphClient, prompt: str, labels: tuple[str, ...] = MEMORY_LA
             break
         seen_words.add(word)
         prompt_seq.append(word)
-    title_seqs = [_words(str(n["properties"].get("title") or "")) for n in seeds]
+    title_seqs = [_words(_title(n["properties"])) for n in seeds]
     about_words = [set(_words(_about(n["properties"]))) for n in seeds]
     context = context_words(cwd)
     stems = _stems(client, set(prompt_seq).union(*about_words, *map(set, title_seqs), context))
@@ -196,10 +208,18 @@ def render_record(node: dict, encoded: Any, *, live: bool, checked_at: str) -> s
     if props.get("_revision"):
         head.append(f"revision `{props['_revision']}`")
     head.extend(f"{name}: {props[name]}" for name in ("status", "scope") if props.get(name))
-    lines = [f"## {props.get('title') or node['id']}", " · ".join(head), ""]
-    body = props.get("body") or props.get("text") or props.get("summary")
+    lines = [f"## {_title(props) or node['id']}", " · ".join(head), ""]
+    body = _first(props, PROSE_COLUMNS)
     if body:
-        lines += [str(body).strip(), ""]
+        lines += [props[body].strip(), ""]
+    # Other text fields (a pre-preset record's tradeoff, say) are part of the record too.
+    key = str(split_node_id(node["id"])[1])
+    shown = {*TITLE_COLUMNS, body, "status", "scope"}
+    extra = [f"{name.replace('_', ' ').capitalize()}: {value.strip()}" for name, value in sorted(props.items())
+             if name not in shown and not name.startswith("_") and isinstance(value, str) and value.strip()
+             and value != key]
+    if extra:
+        lines += [*extra, ""]
     if props.get("_source"):
         lines.append(f"Source: {props['_source']}")
     lines.append(_freshness(encoded, live=live, checked_at=checked_at))
@@ -235,8 +255,19 @@ def prompt_brief(client: GraphClient, prompt: str, *, cwd: str | None = None,
 
 
 def _index_items(client: GraphClient) -> list[dict]:
-    items = client.call("list_memories", MemoryListRequest(view="recent", limit=INDEX_LIMIT))["items"]
-    return [i for i in items if i["label"] in MEMORY_LABELS]
+    """The most recently changed memory records. Each memory label is listed on its own, so
+    newer nodes in a graph's other tables (concepts, services, ...) never crowd memory out."""
+    items: list[dict] = []
+    for label in MEMORY_LABELS:
+        try:
+            listed = client.call("list_memories", MemoryListRequest(label=label, view="recent", limit=INDEX_LIMIT))
+        except GragError as exc:
+            if "Unknown node label" in str(exc):  # this graph has no such table
+                continue
+            raise
+        items += [i for i in listed["items"] if not i.get("managed")]
+    items.sort(key=lambda i: i.get("changed_at") or "", reverse=True)
+    return items[:INDEX_LIMIT]
 
 
 def render_index(items: list[dict], *, link: bool) -> str:
