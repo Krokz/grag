@@ -118,5 +118,7 @@ applied setup: the manifest's hashes identify which files changed, and a separat
 valid `complete.json` marks a finished run. Init rejects stale plans and overlapping
 grag init writers; close external config editors during apply because they do not
 share that lock. Symlinked/hardlinked config files are left intact for manual
-configuration. Existing POSIX permission modes are preserved; custom ACLs and
+configuration, with one exception: a `CLAUDE.md` that links to a Markdown file inside
+the project (for example `CLAUDE.md -> AGENTS.md`) gets its grag block in that file,
+and the link stays. Existing POSIX permission modes are preserved; custom ACLs and
 extended file attributes are not copied to replacement files.

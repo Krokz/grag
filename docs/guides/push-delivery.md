@@ -18,7 +18,11 @@ This sets up:
 | Pointer | a grag block in `CLAUDE.md`, and `.cursor/rules/grag-memory.mdc` | Tells the agent where the briefs are and how to save memory, including a capture step: save a stated decision or a reusable finding before the final answer. |
 
 `init` also adopts the [memory preset](../reference/schema.md#optional-memory-preset)
-(Decision, Insight, Task, Question) and registers **no** MCP server or skill.
+(Decision, Insight, Task, Question) and registers **no** MCP server or skill. Switching
+a project from MCP delivery removes the project's grag MCP entry and grag skills; a
+skill you edited stays, with a note. Running plain `init` later switches back and drops
+the hooks. Records saved before the preset (with `name` and `rationale` rather than
+`title` and `body`) are matched and shown too.
 
 A new project starts with no notes, so nothing is pushed until agents (or you) save
 something. Run `init` inside the project folder, never in your home folder: Claude
