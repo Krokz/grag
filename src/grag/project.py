@@ -785,13 +785,19 @@ def user_mcp_registrations(clients: list[str]) -> list[tuple[str, Path, str | No
 
 def plan_push_ops(clients: list[str], project_root: Path, db_path: Path, *, claude_md: bool = True) -> list[WriteOp | DeleteOp | SkipOp]:
     """Hooks for Claude Code and Cursor, the Cursor rule and the push CLAUDE.md block.
-    Other harnesses use the files layer only. (identity_ops ignores `.grag/brief/`.)"""
+    Other harnesses use the files layer only. (identity_ops ignores `.grag/brief/`.)
+
+    Push registers no MCP server or skill, so the project-level ones an earlier
+    MCP-delivery init wrote are removed (user-modified skills are left in place).
+    """
     ops: list[WriteOp | DeleteOp | SkipOp | None] = []
     if "claude" in clients:
         ops.append(_hooks_op(project_root / ".claude" / "settings.json", "claude", db_path))
+        ops.append(_remove_json_entry(project_root / ".mcp.json", "mcpServers"))
     if "cursor" in clients:
         ops.append(_hooks_op(project_root / ".cursor" / "hooks.json", "cursor", db_path))
         ops.append(_rule_op(project_root))
+        ops.append(_remove_json_entry(project_root / ".cursor" / "mcp.json", "mcpServers"))
     if claude_md:
         path = claude_md_path(project_root)
         op = plan_claude_md_op(project_root, db_path)
@@ -807,7 +813,18 @@ def plan_push_ops(clients: list[str], project_root: Path, db_path: Path, *, clau
         else:
             content = block + "\n"
         ops.append(WriteOp(path, content, op.before))
-    return [op for op in ops if op is not None]
+    return [op for op in ops if op is not None] + plan_skill_removal_ops(clients, project_root)
+
+
+def plan_push_removal_ops(clients: list[str], project_root: Path) -> list[WriteOp | DeleteOp]:
+    """Drop the hooks and Cursor rule push delivery installed, keeping every other hook."""
+    ops: list[WriteOp | DeleteOp | SkipOp | None] = []
+    if "claude" in clients:
+        ops.append(_hooks_op(project_root / ".claude" / "settings.json", "claude", None))
+    if "cursor" in clients:
+        ops.append(_hooks_op(project_root / ".cursor" / "hooks.json", "cursor", None))
+        ops.append(_rule_op(project_root, remove=True))
+    return [op for op in ops if isinstance(op, (WriteOp, DeleteOp))]
 
 
 # ---------------------------------------------------------------------------
@@ -847,12 +864,7 @@ def plan_remove_ops(
                 Path.home() / ".config" / "zed" / "settings.json", "context_servers"
             )
         )
-    if "claude" in clients:
-        ops.append(_hooks_op(project_root / ".claude" / "settings.json", "claude", None))
-    if "cursor" in clients:
-        ops.append(_hooks_op(project_root / ".cursor" / "hooks.json", "cursor", None))
-        rule = _rule_op(project_root, remove=True)
-        ops.append(rule if not isinstance(rule, SkipOp) else None)
+    ops.extend(plan_push_removal_ops(clients, project_root))
     ops.append(plan_claude_md_removal(project_root))
     return [op for op in ops if op is not None] + plan_skill_removal_ops(
         clients, project_root

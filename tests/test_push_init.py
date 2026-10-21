@@ -128,3 +128,19 @@ def test_init_follows_a_claude_md_symlink_inside_the_project(project, tmp_path):
     (root / "CLAUDE.md").symlink_to(outside)
     assert main([*args, "--delivery", "push"]) == 1 and outside.read_text() == "mine\n"
 
+
+def test_switching_delivery_leaves_only_the_chosen_one(project):
+    root, db = project
+    (root / ".mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+    args = ["--db", str(db), "init", "--client", "claude", "--no-verify"]
+    assert main(args) == 0
+    assert "grag" in json.loads((root / ".mcp.json").read_text())["mcpServers"]
+    assert list(root.glob("*/skills/grag/SKILL.md"))
+    # Push registers no MCP server or skill, so the ones MCP delivery wrote go.
+    assert main([*args, "--delivery", "push"]) == 0
+    assert json.loads((root / ".mcp.json").read_text())["mcpServers"] == {"other": {"command": "x"}}
+    assert not list(root.glob("*/skills/grag/SKILL.md"))
+    # And back: MCP delivery drops the push hooks, keeping the user's settings.
+    assert main(args) == 0
+    assert json.loads((root / ".claude/settings.json").read_text()) == {"permissions": {"allow": ["Bash(ls)"]}}
+    assert "grag" in json.loads((root / ".mcp.json").read_text())["mcpServers"]

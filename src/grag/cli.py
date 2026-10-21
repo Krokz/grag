@@ -862,6 +862,7 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
         plan_claude_md_op,
         plan_mcp_ops,
         plan_push_ops,
+        plan_push_removal_ops,
         plan_remove_ops,
         plan_skill_ops,
         preview_ops,
@@ -979,6 +980,8 @@ def _init_command(args: argparse.Namespace, cfg: GragConfig) -> int:
     mcp_ops = []
     if push:
         ops.extend(plan_push_ops(clients, project_root, db_path, claude_md=not args.no_claude_md))
+    else:
+        ops.extend(plan_push_removal_ops(clients, project_root))  # switching back from push delivery
     if not args.no_mcp and not push:
         mcp_ops = plan_mcp_ops(clients, project_root, db_path, stdio=not args.url, port=port, server_url=server_url, server_db=args.server_db, auto_embed=not args.ingest_if_empty)
         ops.extend(mcp_ops)
