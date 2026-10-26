@@ -353,9 +353,9 @@ def storage_version(path: Path) -> int | None:
 
 def runtime_storage_version() -> int:
     """The storage version the installed LadybugDB writes."""
-    import ladybug as lb
+    from ladybug.database import Database
 
-    return int(lb.Database.get_storage_version())
+    return int(Database.get_storage_version())
 
 
 def preserve_before_storage_upgrade(source: Path, from_version: int, to_version: int, *,
