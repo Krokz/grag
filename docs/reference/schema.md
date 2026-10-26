@@ -46,7 +46,7 @@ primary keys and relationship endpoints. For example, `optional` returns a
 `schema_error` naming the property and suggesting `optional_value`; adding
 backticks or setting `allow_similar=true` does not bypass validation.
 
-The policy follows the [Ladybug 0.20.3 grammar](https://github.com/LadybugDB/ladybug/blob/v0.20.3/src/antlr4/Cypher.g4),
+The policy follows the [Ladybug 0.22.0 grammar](https://github.com/LadybugDB/ladybug/blob/v0.22.0/src/antlr4/Cypher.g4),
 not a blanket list of SQL keywords. That grammar permits names such as `Match`,
 `Return`, `Type` and `Limit`. Ordinary identifiers and custom typed primary keys
 retain their behavior. Raw Cypher has the database's own quoting rules; grag's

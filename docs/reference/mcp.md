@@ -28,7 +28,8 @@ revision guards. Expected failures set MCP `isError=true` with readable
 same codes (and HTTP status codes). Validation errors identify nested fields.
 grag 0.10.0 reports `index_inconsistent` for persisted FTS failures;
 follow the [copy-based repair procedure](../operations/recovery.md#inconsistent-full-text-index)
-before retrying the write.
+before retrying the write. `index_stale` marks an index built by LadybugDB 0.20.x;
+see the [storage upgrade](../operations/recovery.md#storage-upgrade).
 Successful text responses carry their metadata once, without a duplicate
 structured string.
 

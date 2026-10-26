@@ -128,20 +128,34 @@ error and see [troubleshooting](operations/troubleshooting.md).
 
 Without an embedder, everything works FTS-only (BM25 is native to the engine).
 
-**LadybugDB compatibility.** grag 0.10.0 pins LadybugDB 0.20.3. grag disables the
-engine's cached-physical-plan fast path on every connection (`CALL
-enable_cached_prepared_statement='none'`, the upstream kill switch for the
-LadybugDB/ladybug#877 family of stale-re-execution bugs) and falls back to per-statement
-eviction of the private prepared-statement cache on older runtimes. Do not downgrade an existing
-database in place: a file opened by 0.20.x uses storage version 47 and cannot be
-opened by 0.19.1 (storage version 43). A rollback requires exporting with the
-newer compatible grag/Ladybug installation and importing into a fresh database.
+**LadybugDB compatibility.** grag pins LadybugDB 0.22.0. That release fixed the
+stale re-execution bugs of the LadybugDB/ladybug#877 family, so grag leaves the
+engine's cached-physical-plan fast path on; earlier grag releases switched it off
+with `CALL enable_cached_prepared_statement='none'`. grag still re-binds its prepared
+statements after schema changes. Use grag's pinned dependency; installing a newer
+Ladybug wheel separately is unqualified.
 
-On the C-API backend, grag also binds integer list members with a consistent
-INT64 type. The upstream 0.20.3 Python wrapper still rejects mixed integer ranges
-such as `[0, 128]` without this adaptation. Stored embedding bytes and cosine
-retrieval remain unchanged.
+**Upgrading a database is one-way.** LadybugDB 0.22.0 rewrites a file to storage
+version 49 on its first writable open; LadybugDB 0.20.x (storage version 47) cannot
+open it afterwards. Before that open, grag copies the database and its sidecars into
+`<database>.pre-storage-v49-<timestamp>-<id>/` beside it, verifies the copy by
+checksum and writes a `manifest.json`. If the copy fails, the database is not opened.
+Read-only opens leave an older file unchanged. To roll back, stop grag and restore
+the preserved `database.lbdb` (and any sidecars) under the original name with the
+older grag release. Delete the bundle once you no longer need the rollback.
 
-The 0.20.4 upgrade is deferred: release qualification observed native process
-failures during Windows FTS preparation and shared-owner shutdown. Use grag's
-pinned dependency; installing a newer Ladybug wheel separately is unqualified.
+On that first open grag also rebuilds every full-text index once: LadybugDB 0.20.x
+hashed non-ASCII strings differently, and 0.22.0 rejects those index entries
+(LadybugDB/ladybug#1092). A table whose STRING primary keys contain non-ASCII
+characters cannot be rebuilt in place; grag logs it, and the fix is `grag export`
+followed by `grag import` into a new file. Until then grag reports `index_stale`
+for lookups of those keys; see [recovery](operations/recovery.md#storage-upgrade).
+
+The FTS and VECTOR extensions are cached per LadybugDB minor version under
+`~/.lbdb/extension/`. After an upgrade, grag downloads the ones an existing index
+needs on first open; run `grag doctor --prepare` beforehand to work offline.
+
+grag uses ladybug's bundled pybind backend. LadybugDB 0.22.0's C-API wrapper
+crashes when it creates a database, so grag refuses that backend, whether forced
+with `LBUG_PYTHON_BACKEND=capi` or used because the pybind module cannot import,
+with a configuration error before it opens the file.

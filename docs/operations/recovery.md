@@ -135,6 +135,31 @@ failed attempts. `grag reindex` can rebuild embeddings once a database opens; it
 cannot fix a failed open. The deprecated `GRAG_WAL_AUTO_RECOVER=1` no longer enables
 in-place lossy recovery, including in supervised deployments.
 
+## Storage upgrade
+
+The first writable open by LadybugDB 0.22.0 upgrades an older database to storage
+version 49 for good. grag first preserves the original files in
+`<database>.pre-storage-v49-<timestamp>-<id>/`: `database.lbdb`, any sidecars
+and a `manifest.json` with their checksums. If that copy fails, grag reports a
+configuration error and leaves the database unopened. To roll back, stop grag and
+copy the preserved files back under the original name, then use the older grag
+release.
+
+On the same open grag rebuilds each full-text index once (LadybugDB/ladybug#1092).
+If the FTS extension cannot load, the rebuild waits for a later open; run
+`grag doctor --prepare` while online. An interrupted rebuild resumes on the next
+open.
+
+`index_stale` means an index built by LadybugDB 0.20.x still holds a non-ASCII
+string. Open the database once for writes, with read-only clients stopped, to
+rebuild its full-text indexes. A table whose STRING primary keys contain
+non-ASCII characters needs a new database:
+
+```sh
+grag --db /path/to/graph.lbdb export -o graph.jsonl
+grag --db /path/to/rebuilt.lbdb import graph.jsonl
+```
+
 ## Inconsistent full-text index
 
 grag 0.10.0 reports `index_inconsistent` when the native engine says
