@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import shutil
-from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -35,10 +34,10 @@ def test_fixture_and_header_reader():
     assert recovery.storage_version(FIXTURE.parent / "absent.lbdb") is None
 
 
-def test_known_runtime_storage_version_matches_a_new_file():
-    if version("ladybug") not in recovery._STORAGE_VERSIONS:
-        pytest.skip("unlisted runtime is probed")
-    assert recovery._STORAGE_VERSIONS[version("ladybug")] == recovery._probe_storage_version()
+def test_runtime_storage_version_matches_a_new_file(tmp_path):
+    with Engine(GragConfig(db_path=tmp_path / "new.lbdb")):
+        pass
+    assert recovery.storage_version(tmp_path / "new.lbdb") == RUNTIME
 
 
 @newer_runtime

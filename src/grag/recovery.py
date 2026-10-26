@@ -336,8 +336,6 @@ def recover_database(
         ) from exc
 
 
-# Storage version each verified LadybugDB release writes; others are probed.
-_STORAGE_VERSIONS = {"0.20.2": 47, "0.20.3": 47, "0.22.0": 49}
 _HEADER_MAGIC = b"LBUG"
 
 
@@ -355,23 +353,9 @@ def storage_version(path: Path) -> int | None:
 
 def runtime_storage_version() -> int:
     """The storage version the installed LadybugDB writes."""
-    known = _STORAGE_VERSIONS.get(importlib.metadata.version("ladybug"))
-    return known if known is not None else _probe_storage_version()
-
-
-def _probe_storage_version() -> int:
-    import tempfile
-
     import ladybug as lb
 
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "probe.lbdb"
-        db = lb.Database(str(path))
-        db.close()
-        version = storage_version(path)
-    if version is None:
-        raise RecoveryError("Cannot read the storage version of a new LadybugDB file.")
-    return version
+    return int(lb.Database.get_storage_version())
 
 
 def preserve_before_storage_upgrade(source: Path, from_version: int, to_version: int, *,
