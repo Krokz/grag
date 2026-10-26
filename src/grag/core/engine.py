@@ -15,6 +15,7 @@ Verified LadybugDB value formats (see tests/test_engine_smoke.py):
 
 from __future__ import annotations
 
+import importlib.metadata
 import logging
 import os
 import queue
@@ -100,6 +101,11 @@ class Engine:
             parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not parent_existed and os.name != "nt":
                 parent.chmod(0o700)
+        # The first writable open by a newer LadybugDB rewrites the file's
+        # storage version for good; keep the original files before it does.
+        self.storage_backup: Path | None = None
+        if self._db_path is not None and not read_only and not _recover_wal:
+            self.storage_backup = self._preserve_before_storage_upgrade(self._db_path)
         self._db = self._open_db(db_path, config)
         if not read_only:
             self._secure_database_files()
@@ -143,6 +149,28 @@ class Engine:
         except BaseException:
             self.close()
             raise
+
+    @staticmethod
+    def _preserve_before_storage_upgrade(path: Path) -> Path | None:
+        from grag.recovery import (
+            preserve_before_storage_upgrade,
+            runtime_storage_version,
+            storage_version,
+        )
+
+        found = storage_version(path)
+        if found is None:
+            return None
+        current = runtime_storage_version()
+        if found >= current:
+            return None
+        bundle = preserve_before_storage_upgrade(path, found, current)
+        logger.warning(
+            "LadybugDB %s upgrades %s from storage version %d to %d; older grag releases cannot open it "
+            "afterwards. The original files are preserved in %s.",
+            importlib.metadata.version("ladybug"), path, found, current, bundle,
+        )
+        return bundle
 
     def _open_db(self, db_path: str, config: GragConfig) -> lb.Database:
         """Strict replay on normal opens; lossy replay is confined to recovery copies."""

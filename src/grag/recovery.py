@@ -336,6 +336,83 @@ def recover_database(
         ) from exc
 
 
+# Storage version each verified LadybugDB release writes; others are probed.
+_STORAGE_VERSIONS = {"0.20.2": 47, "0.20.3": 47, "0.22.0": 49}
+_HEADER_MAGIC = b"LBUG"
+
+
+def storage_version(path: Path) -> int | None:
+    """The storage version in a database file's header; None if it is not one."""
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(12)
+    except OSError:
+        return None
+    if len(header) < 12 or header[:4] != _HEADER_MAGIC:
+        return None
+    return int.from_bytes(header[4:12], "little")
+
+
+def runtime_storage_version() -> int:
+    """The storage version the installed LadybugDB writes."""
+    known = _STORAGE_VERSIONS.get(importlib.metadata.version("ladybug"))
+    return known if known is not None else _probe_storage_version()
+
+
+def _probe_storage_version() -> int:
+    import tempfile
+
+    import ladybug as lb
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "probe.lbdb"
+        db = lb.Database(str(path))
+        db.close()
+        version = storage_version(path)
+    if version is None:
+        raise RecoveryError("Cannot read the storage version of a new LadybugDB file.")
+    return version
+
+
+def preserve_before_storage_upgrade(source: Path, from_version: int, to_version: int, *,
+                                    timeout: float = 300) -> Path:
+    """Snapshot a database before a newer LadybugDB rewrites its storage version.
+
+    The rewrite happens on the first writable open and is one-way: the older
+    runtime refuses the file afterwards. The bundle beside the database holds
+    the verified original files (database.lbdb and its sidecars) and a manifest.
+    """
+    import grag
+
+    source = source.expanduser().absolute().resolve()
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    bundle = source.with_name(f"{source.name}.pre-storage-v{to_version}-{timestamp}-{uuid.uuid4().hex[:8]}")
+    bundle.mkdir(mode=0o700)
+    manifest: dict[str, Any] = {
+        "format": 1, "kind": "storage_upgrade", "source": str(source), "bundle": str(bundle),
+        "created_at": timestamp, "status": "snapshotting",
+        "from_storage_version": from_version, "to_storage_version": to_version,
+        "runtime": {"grag": grag.__version__, "ladybug": importlib.metadata.version("ladybug"),
+                    "python": sys.version.split()[0], "platform": sys.platform},
+        "restore": "With the older grag, copy database.lbdb (and any sidecars) back over the "
+                   "database file under its original name.",
+    }
+    manifest_path = bundle / "manifest.json"
+    _write_json(manifest_path, manifest)
+    snapshot = _worker(["snapshot", str(source), str(bundle)], timeout=timeout)
+    if not snapshot.get("ok"):
+        manifest.update(status="failed", error=snapshot.get("error", "Snapshot failed."))
+        _write_json(manifest_path, manifest)
+        raise RecoveryError(
+            f"Could not preserve the database before its storage upgrade: {manifest['error']}",
+            hint="The database was not opened, so it is unchanged. Stop every server/client using "
+            f"this file and retry; free disk space if the copy ran out. See {manifest_path}.",
+        )
+    manifest.update(status="complete", files=snapshot["files"])
+    _write_json(manifest_path, manifest)
+    return bundle
+
+
 def _main() -> int:
     try:
         if sys.argv[1] == "snapshot":
