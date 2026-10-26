@@ -106,6 +106,7 @@ class Engine:
         # The first writable open by a newer LadybugDB rewrites the file's
         # storage version for good; keep the original files before it does.
         self.storage_backup: Path | None = None
+        prepare_native_runtime()
         if self._db_path is not None and not read_only and not _recover_wal:
             self.storage_backup = self._preserve_before_storage_upgrade(self._db_path)
         self._db = self._open_db(db_path, config)
