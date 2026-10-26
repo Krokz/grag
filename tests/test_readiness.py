@@ -284,8 +284,8 @@ def test_windows_loader_uses_only_owned_dlls_and_keeps_handles(tmp_path, monkeyp
         calls.append((path, kwargs))
         return object()
     monkeypatch.setattr(native.ctypes, "WinDLL", load, raising=False)
-    native.prepare_native_runtime()
-    native.prepare_native_runtime()
+    native._load_windows_runtime()
+    native._load_windows_runtime()
     assert [Path(path) for path, _ in calls] == [tmp_path / name for name in native._DLLS]
     assert all(options == {"winmode": 0x900} for _, options in calls)
     assert len(native._HANDLES) == 2
