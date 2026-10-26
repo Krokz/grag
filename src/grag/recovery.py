@@ -232,12 +232,12 @@ def _replay(path: Path, buffer_pool_size: int, *, allow_loss: bool) -> dict:
     from grag.core.engine import Engine
 
     config = GragConfig(db_path=path, embedder=None, buffer_pool_size=buffer_pool_size)
-    with Engine(config, _recover_wal=allow_loss) as engine:
+    with Engine(config, _recover_wal=allow_loss, _preserved=True) as engine:
         tables = _inspect(engine)
         engine.execute_write("CHECKPOINT")
     # A strict reopen must succeed without fallback and retain all observed
     # node/relationship counts. This does not establish application semantics.
-    with Engine(config) as engine:
+    with Engine(config, _preserved=True) as engine:
         if _inspect(engine) != tables:
             raise RecoveryError("Recovered table counts changed after checkpoint/reopen.")
         engine.execute_write("CHECKPOINT")

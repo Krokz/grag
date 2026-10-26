@@ -83,7 +83,8 @@ class EngineResult:
 
 
 class Engine:
-    def __init__(self, config: GragConfig, *, _recover_wal: bool = False, read_only: bool = False):
+    def __init__(self, config: GragConfig, *, _recover_wal: bool = False, _preserved: bool = False,
+                 read_only: bool = False):
         self.config = config
         # Validate even model_copy/assignment overrides before opening any file.
         # Like native buffer sizing, this setting belongs to the engine lifetime.
@@ -105,9 +106,10 @@ class Engine:
                 parent.chmod(0o700)
         # The first writable open by a newer LadybugDB rewrites the file's
         # storage version for good; keep the original files before it does.
+        # Private _preserved: a recovery copy whose originals are already kept.
         self.storage_backup: Path | None = None
         prepare_native_runtime()
-        if self._db_path is not None and not read_only and not _recover_wal:
+        if self._db_path is not None and not read_only and not (_recover_wal or _preserved):
             self.storage_backup = self._preserve_before_storage_upgrade(self._db_path)
         self._db = self._open_db(db_path, config)
         if not read_only:

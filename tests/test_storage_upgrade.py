@@ -72,6 +72,17 @@ def test_backup_ignores_modules_in_the_working_directory(tmp_path, monkeypatch):
 
 
 @newer_runtime
+def test_recovery_of_an_old_file_keeps_one_copy_of_the_originals(tmp_path):
+    db = _copy(tmp_path)
+    manifest = recovery.recover_database(GragConfig(db_path=db))
+    bundle = Path(manifest["bundle"])
+    assert manifest["status"] == "verified"
+    assert (bundle / "original" / "database.lbdb").read_bytes() == FIXTURE.read_bytes()
+    assert list(bundle.rglob("*.pre-storage-v*")) == []
+    assert db.read_bytes() == FIXTURE.read_bytes()
+
+
+@newer_runtime
 def test_read_only_open_leaves_an_old_file_alone(tmp_path):
     db = _copy(tmp_path)
     with Engine(GragConfig(db_path=db), read_only=True) as engine:
