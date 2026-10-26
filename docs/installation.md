@@ -140,7 +140,8 @@ version 49 on its first writable open; LadybugDB 0.20.x (storage version 47) can
 open it afterwards. Before that open, grag copies the database and its sidecars into
 `<database>.pre-storage-v49-<timestamp>-<id>/` beside it, verifies the copy by
 checksum and writes a `manifest.json`. If the copy fails, the database is not opened.
-Read-only opens leave an older file unchanged. To roll back, stop grag and restore
+Any writable open upgrades the file, including an offline `grag export` or
+`grag search` against it; read-only opens leave it unchanged. To roll back, stop grag and restore
 the preserved `database.lbdb` (and any sidecars) under the original name with the
 older grag release. Delete the bundle once you no longer need the rollback.
 

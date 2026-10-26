@@ -138,7 +138,8 @@ in-place lossy recovery, including in supervised deployments.
 ## Storage upgrade
 
 The first writable open by LadybugDB 0.22.0 upgrades an older database to storage
-version 49 for good. grag first preserves the original files in
+version 49 for good, whether a server, an offline `grag export` or another CLI
+command opens it. grag first preserves the original files in
 `<database>.pre-storage-v49-<timestamp>-<id>/`: `database.lbdb`, any sidecars
 and a `manifest.json` with their checksums. If that copy fails, grag reports a
 configuration error and leaves the database unopened. To roll back, stop grag and
