@@ -16,9 +16,11 @@ Verified LadybugDB value formats (see tests/test_engine_smoke.py):
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import logging
 import os
 import queue
+import re
 import threading
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager, suppress
@@ -146,6 +148,7 @@ class Engine:
                     self.plan_cache_disabled = self._disable_plan_cache(self._write_conn)
                     self._preload_extensions()
                 self._stamp_version()
+                self._rebuild_rehashed_indexes()
         except BaseException:
             self.close()
             raise
@@ -295,6 +298,96 @@ class Engine:
             except GragError as exc:
                 logger.warning("%s extension is unavailable (%s); operations on its indexes will fail. "
                                "Run grag doctor --prepare while online.", name, exc.message)
+
+    # First storage version whose string hash differs from 0.20.x's (LadybugDB#1092).
+    _REHASHED_STORAGE_VERSION = 49
+    _INDEX_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+    def _rebuild_rehashed_indexes(self) -> None:
+        """Rebuild FTS indexes once after LadybugDB changed its string hash.
+
+        LadybugDB 0.20.x placed non-ASCII strings under a different hash, and
+        0.22 refuses those index entries (LadybugDB#1092): searching for a
+        non-ASCII term, or updating a row whose indexed text holds one, fails
+        until the index is rebuilt. FTS indexes are derived, so each is dropped
+        and recreated from its own definition. The definitions are saved in
+        _grag_meta before the first drop, and ``storage_version`` only after
+        the last create, so an interrupted rebuild resumes on the next open.
+        Primary-key indexes cannot be rebuilt in place: tables with non-ASCII
+        keys are reported with the export/import remedy.
+        """
+        from grag.recovery import runtime_storage_version
+
+        current = runtime_storage_version()
+        if current < self._REHASHED_STORAGE_VERSION:
+            return
+        try:
+            done = self._get_meta("storage_version")
+            pending = json.loads(self._get_meta("storage_rebuild_pending") or "{}")
+        except GragError:
+            return  # no _grag_meta: version stamping already logged why
+        if done is not None and int(done) >= self._REHASHED_STORAGE_VERSION:
+            return
+        indexes = self._run(self._write_conn, "CALL SHOW_INDEXES() RETURN *", None).as_dicts()
+        fts = [idx for idx in indexes if str(idx["index_type"]).upper() == "FTS"]
+        unavailable = ("The full-text indexes of %s were not rebuilt for LadybugDB %s (%s); they are "
+                       "rebuilt on a later open. Run grag doctor --prepare while online.")
+        runtime = importlib.metadata.version("ladybug")
+        if any(not idx["extension_loaded"] for idx in fts):
+            logger.warning(unavailable, self.config.db_path, runtime, "FTS extension not loaded")
+            return
+        existing = {f"{idx['table_name']}/{idx['index_name']}" for idx in fts}
+        plan = dict(pending)
+        for idx in fts:
+            table, name = str(idx["table_name"]), str(idx["index_name"])
+            definition = str(idx.get("index_definition") or "").strip().rstrip(";").strip()
+            if not definition.upper().startswith("CALL CREATE_FTS_INDEX("):
+                columns = ", ".join(f"'{column}'" for column in idx["property_names"])
+                definition = f"CALL CREATE_FTS_INDEX('{table}', '{name}', [{columns}])"
+            plan[f"{table}/{name}"] = definition
+        for key in list(plan):
+            table, _, name = key.partition("/")
+            if not (self._INDEX_NAME.fullmatch(table) and self._INDEX_NAME.fullmatch(name)):
+                logger.warning("Skipped rebuilding FTS index %s on %s: unexpected name.", name, table)
+                del plan[key]
+        self._set_meta("storage_rebuild_pending", json.dumps(plan, sort_keys=True))
+        try:
+            for key, definition in sorted(plan.items()):
+                table, _, name = key.partition("/")
+                if key in existing:
+                    self.execute_write(f"CALL DROP_FTS_INDEX('{table}', '{name}')")
+                self.execute_write(definition)
+        except GragError as exc:
+            logger.warning(unavailable, self.config.db_path, runtime, exc.message)
+            return
+        finally:
+            self._catalog_generation += 1
+        for table in self._non_ascii_key_tables():
+            logger.warning(
+                "Table %s in %s has non-ASCII STRING primary keys indexed by LadybugDB 0.20.x; looking "
+                "them up fails until the table is rebuilt: grag export, then grag import into a new "
+                "--db file.", table, self.config.db_path)
+        self._set_meta("storage_version", str(current))
+        self._set_meta("storage_rebuild_pending", "{}")
+        if plan:
+            logger.warning("Rebuilt %d full-text index(es) of %s for LadybugDB %s.", len(plan),
+                           self.config.db_path, runtime)
+
+    def _non_ascii_key_tables(self) -> list[str]:
+        tables = self._run(self._write_conn, "CALL SHOW_TABLES() RETURN name, type", None).rows
+        found = []
+        for table, kind in tables:
+            if kind != "NODE" or not self._INDEX_NAME.fullmatch(str(table)):
+                continue
+            info = self._run(self._write_conn, f"CALL TABLE_INFO('{table}') RETURN *", None).as_dicts()
+            key = next((col for col in info if col.get("primary key")), None)
+            if key is None or str(key["type"]) != "STRING":
+                continue
+            count = self._run(self._write_conn, f"MATCH (n:`{table}`) WHERE regexp_matches(n.`{key['name']}`, "
+                              "'[^[:ascii:]]') RETURN count(*)", None).rows[0][0]
+            if count:
+                found.append(str(table))
+        return found
 
     def _index_extensions(self) -> set[str]:
         """Extensions the database's existing indexes need (FTS, VECTOR)."""
@@ -683,6 +776,10 @@ class Engine:
                 from grag.core.errors import IndexConsistencyError
 
                 raise IndexConsistencyError(str(exc)) from exc
+            if "stale string primary-key hash index entry" in str(exc):
+                from grag.core.errors import StaleIndexError
+
+                raise StaleIndexError(str(exc)) from exc
             if str(exc).startswith("Buffer manager exception:") and "buffer pool is full" in str(exc):
                 from grag.core.errors import ResourceLimitError
 
