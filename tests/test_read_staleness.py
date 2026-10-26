@@ -6,16 +6,17 @@ state instead of re-scanning with the new parameters. Affected shapes include
 traversals/joins, ORDER BY, LIMIT/top-k (which covers QUERY_FTS_INDEX and
 QUERY_VECTOR_INDEX), OPTIONAL MATCH and UNION. Single-table scans are clean.
 
-grag's write path evicts the cached plan before every write (see
-Engine.execute_write); reads run on pooled connections and keep their cache.
-These tests replay grag's exact parameterized read shapes — FTS seed queries,
+From 0.22.0 grag leaves LadybugDB's plan cache on (the replays were fixed
+upstream); on 0.20.2+ it switches the cache off on every connection, and the
+Python prepared-statement memo is re-bound after catalog changes either way
+(see Engine._configure_plan_cache and Engine._clear_prepared_cache). These tests replay grag's exact parameterized read shapes — FTS seed queries,
 k-hop expansion, vector-index queries — three times with different parameters
 over the pooled reader and assert each execution sees its own parameters.
 Sequential execute() calls reuse the same pooled connection, which is the
 upstream trigger condition.
 
-If any of these fail, the read side needs the same eviction the write path
-got (or a ladybug upgrade past the fix, upstream commit 96a4b080).
+If any of these fail on a trusted runtime, turn the kill switch back on for
+it (Engine._TRUSTED_PLAN_CACHE).
 """
 
 from __future__ import annotations
@@ -164,7 +165,7 @@ def test_search_knowledge_repeated_queries_not_stale(tmp_path):
 
 
 def test_warm_whole_entity_reads_follow_added_columns_and_rollback(engine):
-    """0.20.2 disables physical plan caching but retains the bound row shape."""
+    """The Python memo retains the bound row shape across ALTER, with or without plan caching."""
     import threading
     engine.execute_write('CREATE NODE TABLE Memo(id STRING PRIMARY KEY, body STRING)')
     engine.execute_write("CREATE (n:Memo {id:'a',body:'evidence'})")

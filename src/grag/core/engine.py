@@ -130,11 +130,11 @@ class Engine:
         self._readers: queue.Queue = queue.Queue()
         self._readers_created = 0
         self._readers_lock = threading.Lock()
-        # LadybugDB >= 0.20.2 exposes a plan-cache kill switch; older runtimes
-        # need the private-cache eviction workaround (see _clear_prepared_cache).
+        # LadybugDB 0.22 fixed cached-plan replays and 0.20.2+ has a kill switch
+        # for them; older runtimes need eviction (see _clear_prepared_cache).
         try:
             self._set_timeout(self._write_conn, 0)
-            self.plan_cache_disabled = self._disable_plan_cache(self._write_conn)
+            self.plan_cache_safe = self._configure_plan_cache(self._write_conn)
             self._preload_extensions()
             if not read_only:
                 if self._retire_native_vector_indexes():
@@ -146,7 +146,7 @@ class Engine:
                     self._db = self._open_db(db_path, config)
                     self._write_conn = lb.Connection(self._db)
                     self._set_timeout(self._write_conn, 0)
-                    self.plan_cache_disabled = self._disable_plan_cache(self._write_conn)
+                    self.plan_cache_safe = self._configure_plan_cache(self._write_conn)
                     self._preload_extensions()
                 self._stamp_version()
                 self._rebuild_rehashed_indexes()
@@ -479,9 +479,9 @@ class Engine:
         QUERY_VECTOR_INDEX, grag's seed shapes) replaying the first execution's
         rows: the FTS seed query text is identical for every search on a table,
         so a warm reader pool would answer every search with the first one's
-        results. The engine disables the plan cache on every connection
-        (0.20.2+) and, on older runtimes, evicts the prepared statements before
-        each read. See tests/test_read_staleness.py.
+        results. LadybugDB 0.22 fixed that; on 0.20.2+ the engine disables the
+        plan cache on every connection and, on older runtimes, evicts the
+        prepared statements before each read. See tests/test_read_staleness.py.
         """
         if self._transaction_owner == threading.get_ident():
             # Introspection and endpoint checks in a mutation must see the
@@ -546,9 +546,9 @@ class Engine:
         instead of updating; a second ``define_schema`` failed the same way;
         every edge after the first of its type collapsed onto the first edge's
         endpoints; a parameterized DELETE (edge pruning) targeted the first
-        row's endpoints. The plan cache is therefore disabled on every
-        connection (0.20.2+ kill switch), with per-statement eviction as the
-        fallback on older runtimes. See
+        row's endpoints. LadybugDB 0.22 fixed that; on 0.20.2+ the plan cache
+        is disabled on every connection (kill switch), with per-statement
+        eviction as the fallback on older runtimes. See
         tests/test_mutate.py::test_upsert_edges_distinct_endpoints_*.
         """
         with self._write_lock:
@@ -653,21 +653,33 @@ class Engine:
                 self._secure_database_files()
 
     # Ladybug's Python layer memoises PreparedStatement objects per (query
-    # text, param types) without bound. With the plan cache disabled that memo
-    # is harmless for correctness but grows with every distinct user Cypher
+    # text, param types) without bound. With a safe plan cache that memo is
+    # harmless for correctness but grows with every distinct user Cypher
     # text on a long-running server, so it is trimmed past this size.
     _PREPARED_MEMO_LIMIT = 256
+    # LadybugDB 0.22.0 fixed the cached-plan replays the kill switch guarded
+    # against (LadybugDB#1158, #1161, #1169, #1259); grag's full suite and a
+    # repeated parameterized QUERY_FTS_INDEX pass with its plan cache on.
+    _TRUSTED_PLAN_CACHE = (0, 22, 0)
 
-    def _disable_plan_cache(self, conn: lb.Connection) -> bool:
-        """Turn off LadybugDB's cached-physical-plan fast path on `conn`.
+    @classmethod
+    def _plan_cache_trusted(cls) -> bool:
+        return _version_tuple(importlib.metadata.version("ladybug")) >= cls._TRUSTED_PLAN_CACHE
 
+    def _configure_plan_cache(self, conn: lb.Connection) -> bool:
+        """Make LadybugDB's cached-physical-plan fast path safe on `conn`.
+
+        From 0.22.0 the cache is left on. Before that,
         ``enable_cached_prepared_statement`` (0.20.2+) is the upstream kill
         switch for the class of bugs behind LadybugDB/ladybug#841/#870/#877:
         a re-executed parameterized statement replaying its first execution's
-        state. With it set to ``'none'`` every execution maps a fresh plan and
-        no private-internals eviction is needed. Returns False on runtimes
-        that do not know the setting (the fallback path handles them).
+        state. With it set to ``'none'`` every execution maps a fresh plan.
+        Either way only the Python memo's catalog re-bind and trim remain.
+        Returns False on runtimes that do not know the setting (the fallback
+        path evicts every prepared statement instead).
         """
+        if self._plan_cache_trusted():
+            return True
         try:
             self._run(conn, "CALL enable_cached_prepared_statement='none'", None)
         except CypherError:
@@ -681,8 +693,8 @@ class Engine:
     def _clear_prepared_cache(self, conn: lb.Connection) -> None:
         """Keep a connection's prepared-statement memo from replaying stale plans.
 
-        With the plan cache disabled at the engine level (0.20.2+), cached
-        entries are safe to reuse — only their unbounded growth is a concern,
+        With a safe plan cache (trusted from 0.22.0, switched off on 0.20.2+),
+        cached entries are safe to reuse — only their unbounded growth is a concern,
         so the memo is trimmed best-effort once it passes _PREPARED_MEMO_LIMIT.
 
         Fallback (older runtimes): drop every cached prepared statement before
@@ -696,7 +708,7 @@ class Engine:
         cache = getattr(conn, "_pybind_implicit_prepared_cache", None)
         lock = getattr(conn, "_prepared_cache_lock", None)
         catalog_current = self._prepared_catalog.get(conn) == self._catalog_generation
-        if self.plan_cache_disabled and catalog_current:
+        if self.plan_cache_safe and catalog_current:
             if cache is not None and lock is not None:
                 with suppress(Exception):
                     if len(cache) > self._PREPARED_MEMO_LIMIT:
@@ -830,8 +842,8 @@ class Engine:
                     conn = lb.Connection(self._db)
                     try:
                         self._set_timeout(conn, 0)
-                        if self.plan_cache_disabled:
-                            self._disable_plan_cache(conn)
+                        if self.plan_cache_safe:
+                            self._configure_plan_cache(conn)
                     except BaseException:
                         self._configured_timeouts.pop(conn, None)
                         conn.close()
@@ -852,6 +864,7 @@ class Engine:
         return {"backend": connection_backend(self._write_conn), "version": version("ladybug"),
                 "statement_timeout_ms": self._statement_timeout_ms,
                 "timeout_mode": "native", "completion_timeout_ms": 0,
+                "plan_cache": ("on" if self._plan_cache_trusted() else "off") if self.plan_cache_safe else "evict",
                 "writer_state": "reopen_required" if self._writer_recovery_required else "ready"}
 
     def close(self) -> None:
