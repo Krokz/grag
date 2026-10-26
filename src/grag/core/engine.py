@@ -719,7 +719,7 @@ class Engine:
                 "LadybugDB query safety check failed: the runtime does not "
                 "expose the prepared-statement cache internals grag requires; "
                 "refusing the query to prevent cached-plan data corruption.",
-                hint="Install the verified runtime with: pip install 'ladybug==0.20.3'.",
+                hint="Install the verified runtime with: pip install 'ladybug==0.22.0'.",
             )
         self._evict_prepared(cache, lock)
         self._prepared_catalog[conn] = self._catalog_generation

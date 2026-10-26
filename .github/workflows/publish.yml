@@ -70,7 +70,7 @@ jobs:
 
       - name: Fetch LadybugDB extensions (cache-busting; verify content hash)
         # FTS/VECTOR are downloaded from extension.ladybugdb.com on first use and
-        # keyed by MINOR version (v0.20.0/), so a republish for a new patch wheel
+        # keyed by MINOR version (v0.22.0/), so a republish for a new patch wheel
         # replaces them in place. After the 0.20.2 republish Cloudflare edges kept
         # serving the old binaries to some runners and the new ones to others; a
         # wheel/extension mismatch segfaults inside ladybug. The CDN also
@@ -84,23 +84,23 @@ jobs:
           esac
           expected() {
             case "$1" in
-              linux_amd64/fts) echo 20ae75581a4515d59e945974dfd2e154944b9990ce5865a5eb9dfe2b13176ad6 ;;
-              linux_amd64/vector) echo b8b17e0fea13d84208aeb7d4752771e3d86b8c5f1ce1713210b1db4297929450 ;;
-              osx_arm64/fts) echo 26982d5f0bc7ec5a1514dc9a812cb1955db153f8b0d985116f0d9ebfe07c05fc ;;
-              osx_arm64/vector) echo bbf21d28370ef9827703a816bebe54ad5cfad4a9c5ff551591cf67923fc3a6b1 ;;
-              win_amd64/fts) echo 89c8048859876612fbbe126e0adf7c36ebcb785f89a9bb4243f3b20826123a0e ;;
-              win_amd64/vector) echo 1dd860ff1ffab9c1170a96d285e8dd65551ccacd501955b94860381d4ca1029c ;;
+              linux_amd64/fts) echo 8fcc16c1f26ddea668ca76bc18f6f83a1588238a4baa08511106baa51e5f4430 ;;
+              linux_amd64/vector) echo 23da57e805fed208f1eacb4b011cb0c2e917ae098fa6853763e44221211e71b0 ;;
+              osx_arm64/fts) echo 6fdf9749f47ca2e35c82302055ff441061a68158dfb2c4a61c396ccd6dabe289 ;;
+              osx_arm64/vector) echo 7a8232ac89814b9edd0e8eb13f75438646b1b1d2a951b916546d4626c0da6ae5 ;;
+              win_amd64/fts) echo fa100cd897fa86322606bfc9ad3fca93a2f079c1311ed6515d81b191279b785e ;;
+              win_amd64/vector) echo c3ce6dad6098a499a15cda375edc0611a2dbdda05833b05e0f5b7620351c375c ;;
             esac
           }
           digest() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
-          base="$HOME/.lbdb/extension/0.20.0/$plat"
+          base="$HOME/.lbdb/extension/0.22.0/$plat"
           for ext in fts vector; do
             mkdir -p "$base/$ext"
             file="$base/$ext/lib$ext.lbug_extension"
             want=$(expected "$plat/$ext")
             ok=0
             for attempt in 1 2 3 4 5 6; do
-              url="https://extension.ladybugdb.com/v0.20.0/$plat/$ext/lib$ext.lbug_extension?bust=$RANDOM$RANDOM$attempt"
+              url="https://extension.ladybugdb.com/v0.22.0/$plat/$ext/lib$ext.lbug_extension?bust=$RANDOM$RANDOM$attempt"
               if curl -fsSL "$url" -o "$file" && [ "$(digest "$file")" = "$want" ]; then ok=1; break; fi
               echo "attempt $attempt: sha256 $(digest "$file" 2>/dev/null)"; sleep $((attempt * 5))
             done

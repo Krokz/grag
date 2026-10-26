@@ -1,4 +1,4 @@
-"""Real native deadlines and completion safety; also run under forced C-API in CI."""
+"""Real native deadlines and completion safety; also run from the installed wheel in CI."""
 from __future__ import annotations
 
 import os
