@@ -245,11 +245,21 @@ def _replay(path: Path, buffer_pool_size: int, *, allow_loss: bool) -> dict:
 
 
 def _worker(args: list[str], *, timeout: float) -> dict:
+    # `python -m` puts the working directory first on sys.path; grag usually
+    # runs from a project checkout, whose inspect.py or json.py would shadow
+    # the standard library. Start the worker from an empty directory.
+    import tempfile
+
+    env = dict(os.environ)
+    if env.get("PYTHONPATH"):  # relative entries would follow the new directory
+        env["PYTHONPATH"] = os.pathsep.join(
+            str(Path(entry).absolute()) for entry in env["PYTHONPATH"].split(os.pathsep) if entry)
     try:
-        result = subprocess.run(  # noqa: S603 — fixed module, argv paths, no shell
-            [sys.executable, "-m", "grag.recovery", *args],
-            capture_output=True, text=True, timeout=timeout, check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="grag-worker-") as cwd:
+            result = subprocess.run(  # noqa: S603 — fixed module, argv paths, no shell
+                [sys.executable, "-m", "grag.recovery", *args],
+                capture_output=True, text=True, timeout=timeout, check=False, cwd=cwd, env=env,
+            )
     except subprocess.TimeoutExpired as exc:
         raise RecoveryError("Recovery worker timed out; preserved inputs remain available.") from exc
     try:

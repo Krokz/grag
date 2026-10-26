@@ -59,6 +59,19 @@ def test_writable_open_preserves_the_original_files_first(tmp_path):
 
 
 @newer_runtime
+def test_backup_ignores_modules_in_the_working_directory(tmp_path, monkeypatch):
+    # grag runs from project checkouts; their files must not shadow the stdlib.
+    project = tmp_path / "project"
+    project.mkdir()
+    for name in ("inspect.py", "json.py"):
+        (project / name).write_text("raise SystemExit('shadowed the standard library')\n")
+    monkeypatch.chdir(project)
+    db = _copy(tmp_path)
+    with Engine(GragConfig(db_path=db)) as engine:
+        assert engine.storage_backup is not None
+
+
+@newer_runtime
 def test_read_only_open_leaves_an_old_file_alone(tmp_path):
     db = _copy(tmp_path)
     with Engine(GragConfig(db_path=db), read_only=True) as engine:
