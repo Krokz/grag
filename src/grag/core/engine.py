@@ -240,14 +240,43 @@ class Engine:
         when a fresh process takes a different first path. Loading here covers
         every path uniformly.
 
-        Tolerant by design: an extension that was never INSTALLed (fully
-        offline) cannot have built an index, so a failed LOAD is safe to skip.
+        A failed LOAD is skipped unless an existing index needs the extension.
+        The cache is keyed by LadybugDB's minor version, so after a minor
+        upgrade (or on a new machine) a database with an FTS index finds its
+        extension uncached; that one is INSTALLed here. Offline, the failure is
+        logged and the affected operations report the unloaded extension.
         Extensions are scoped to the Database, so the write connection's LOAD
         covers the pooled read connections too.
         """
+        needed: set[str] | None = None
         for name in ("FTS", "VECTOR"):
-            with suppress(GragError):
+            try:
                 self._run(self._write_conn, f"LOAD EXTENSION {name}", None)
+                continue
+            except GragError:
+                pass
+            if needed is None:
+                needed = self._index_extensions()
+            if name not in needed:
+                continue
+            logger.warning("Preparing %s extension for this database's indexes: first use may download "
+                           "from extension.ladybugdb.com to ~/.lbdb/extension.", name)
+            try:
+                self._run(self._write_conn, f"INSTALL {name}", None)
+                self._run(self._write_conn, f"LOAD EXTENSION {name}", None)
+            except GragError as exc:
+                logger.warning("%s extension is unavailable (%s); operations on its indexes will fail. "
+                               "Run grag doctor --prepare while online.", name, exc.message)
+
+    def _index_extensions(self) -> set[str]:
+        """Extensions the database's existing indexes need (FTS, VECTOR)."""
+        try:
+            indexes = self._run(self._write_conn, "CALL SHOW_INDEXES() RETURN *", None).as_dicts()
+        except GragError:
+            return set()
+        kinds = {"FTS": "FTS", "HNSW": "VECTOR"}
+        return {kinds[str(idx["index_type"]).upper()] for idx in indexes
+                if str(idx["index_type"]).upper() in kinds}
 
     # -- version stamp ---------------------------------------------------------
 
@@ -631,6 +660,12 @@ class Engine:
 
                 raise ResourceLimitError("native_buffer_bytes", self.config.buffer_pool_size,
                     hint="Narrow the query/labels/hops or restart with more GRAG_BUFFER_POOL_MB if the machine has capacity. The default is 256 MiB; this is a memory limit, not a Cypher syntax error.") from exc
+            if "but its extension is not loaded" in str(exc):
+                raise CypherError(
+                    str(exc),
+                    hint="This table's index needs a LadybugDB extension that is not cached. Run grag doctor "
+                    "--prepare while online, then restart grag. Keep the database and sidecars.",
+                ) from exc
             raise CypherError(
                 str(exc),
                 hint="Check Cypher syntax and confirm table/property names via describe_schema.",
