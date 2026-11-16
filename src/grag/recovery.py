@@ -43,6 +43,10 @@ def is_replay_error(message: str) -> bool:
     # and route it to the same preserve-and-recover-a-copy guidance.
     if "trying to a create a vector with any type" in message:
         return True
+    # LadybugDB 0.22: a WAL whose last record is cut short (a torn tail) can
+    # read past the end of the file instead of failing its checksum.
+    if re.search(r"reading past the end of the file .+?\.(wal|shadow) with size", message):
+        return True
     return bool(re.search(r"\b(wal|shadow)\b", message)) and any(
         word in message for word in ("replay", "corrupt", "checksum")
     )
