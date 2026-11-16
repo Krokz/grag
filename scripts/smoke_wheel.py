@@ -61,7 +61,7 @@ def timeout_gate(python: Path, root: Path, env: dict[str, str]) -> None:
     """Exercise the installed wheel's native deadlines and its C-API refusal.
 
     pytest is installed only after the ordinary clean-install probes pass.
-    Ladybug 0.22.0's C-API wrapper crashes creating a database (its
+    Ladybug 0.22.x's C-API wrapper crashes creating a database (its
     lbug_system_config lacks two fields the library added), so grag refuses
     that backend before any native call; prove the refusal is a clean error.
     """

@@ -12,13 +12,14 @@ license = { text = "MIT" }
 # Avoid recursive license discovery in local development environments.
 license-files = ["LICENSE"]
 dependencies = [
-    # Exact for storage/native compatibility. 0.22.0 writes storage version 49
+    # Exact for storage/native compatibility. 0.22.x writes storage version 49
     # (one-way; grag preserves the old files and rebuilds FTS indexes on first
-    # open). Its C-API wrapper crashes on database init, so grag refuses that
+    # open); 0.22.3 also stops crashing on a torn WAL tail. Its C-API wrapper
+    # crashes on database init (0.22.0-0.22.3), so grag refuses that
     # backend. Keep grag's typed parameters, timeout and prepared-memo
     # safeguards. Qualify the matching minor-version extension binaries on
     # every supported platform.
-    "ladybug==0.22.0",
+    "ladybug==0.22.3",
     "fastapi>=0.110",
     "uvicorn>=0.29",
     "mcp>=2.0",

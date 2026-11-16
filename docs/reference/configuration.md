@@ -131,7 +131,7 @@ environment configuration rejects invalid integers before opening the database.
 The owning server's `/api/health` reports its `engine.backend`, version, effective
 `statement_timeout_ms`, `completion_timeout_ms` and `writer_state`. Recreate a Python
 Engine to apply configuration changes. The pybind backend uses native limits. grag
-refuses LadybugDB 0.22.0's C-API backend, which crashes when it creates a database
+refuses LadybugDB 0.22.x's C-API backend, which crashes when it creates a database
 (see [engine compatibility](../installation.md#engine-compatibility)).
 
 

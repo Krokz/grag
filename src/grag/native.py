@@ -82,7 +82,7 @@ def check_backend() -> None:
 
     grag's wheels use ladybug's bundled pybind backend; the C-API backend loads
     only when LBUG_PYTHON_BACKEND=capi forces it or the pybind module cannot
-    import. Check before any native call: LadybugDB 0.22.0's wrapper declares
+    import. Check before any native call: LadybugDB 0.22.x's wrapper declares
     lbug_system_config without two fields its library added, so the struct
     returned by value overruns the wrapper's copy and creating a database
     segfaults, too early for configure_query_timeout's check.

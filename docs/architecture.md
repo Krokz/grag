@@ -157,7 +157,7 @@ reread and reconciliation. See [memory writes](guides/memory.md).
 Each engine has one write connection and a reader pool (default maximum: four).
 Other threads read committed state while a transaction's own reads use its writer.
 Limits bound admitted operations and decoded query work; they are not a hard
-process-memory ceiling. grag pins LadybugDB 0.22.0 and keeps its prepared-statement
+process-memory ceiling. grag pins LadybugDB 0.22.3 and keeps its prepared-statement
 re-bind and native timeout safeguards. Ordinary statements default to a cooperative
 30-second native limit; commit, rollback and checkpoint finish without that limit.
 An uncertain transaction outcome blocks further writes until reopen.

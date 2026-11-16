@@ -128,14 +128,14 @@ error and see [troubleshooting](operations/troubleshooting.md).
 
 Without an embedder, everything works FTS-only (BM25 is native to the engine).
 
-**LadybugDB compatibility.** grag pins LadybugDB 0.22.0. That release fixed the
+**LadybugDB compatibility.** grag pins LadybugDB 0.22.3. LadybugDB 0.22.0 fixed the
 stale re-execution bugs of the LadybugDB/ladybug#877 family, so grag leaves the
 engine's cached-physical-plan fast path on; earlier grag releases switched it off
 with `CALL enable_cached_prepared_statement='none'`. grag still re-binds its prepared
 statements after schema changes. Use grag's pinned dependency; installing a newer
 Ladybug wheel separately is unqualified.
 
-**Upgrading a database is one-way.** LadybugDB 0.22.0 rewrites a file to storage
+**Upgrading a database is one-way.** LadybugDB 0.22 rewrites a file to storage
 version 49 on its first writable open; LadybugDB 0.20.x (storage version 47) cannot
 open it afterwards. Before that open, grag copies the database and its sidecars into
 `<database>.pre-storage-v49-<timestamp>-<id>/` beside it, verifies the copy by
@@ -146,7 +146,7 @@ the preserved `database.lbdb` (and any sidecars) under the original name with th
 older grag release. Delete the bundle once you no longer need the rollback.
 
 On that first open grag also rebuilds every full-text index once: LadybugDB 0.20.x
-hashed non-ASCII strings differently, and 0.22.0 rejects those index entries
+hashed non-ASCII strings differently, and 0.22 rejects those index entries
 (LadybugDB/ladybug#1092). A table whose STRING primary keys contain non-ASCII
 characters cannot be rebuilt in place; grag logs it, and the fix is `grag export`
 followed by `grag import` into a new file. Until then grag reports `index_stale`
@@ -156,7 +156,7 @@ The FTS and VECTOR extensions are cached per LadybugDB minor version under
 `~/.lbdb/extension/`. After an upgrade, grag downloads the ones an existing index
 needs on first open; run `grag doctor --prepare` beforehand to work offline.
 
-grag uses ladybug's bundled pybind backend. LadybugDB 0.22.0's C-API wrapper
+grag uses ladybug's bundled pybind backend. LadybugDB 0.22.x's C-API wrapper
 crashes when it creates a database, so grag refuses that backend, whether forced
 with `LBUG_PYTHON_BACKEND=capi` or used because the pybind module cannot import,
 with a configuration error before it opens the file.
