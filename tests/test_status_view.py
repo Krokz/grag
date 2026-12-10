@@ -48,7 +48,8 @@ def test_problems_are_grouped_with_fixes_and_noise_is_hidden():
     assert "1 of 1 code root(s) need attention" in text and "Legacy index has no saved scope/options" in text
     assert "(not used here)" in text  # the shadowed registration's mismatch is informational
     assert text.count("[database_mismatch]") == 1  # the active one is a problem
-    assert "⚠ 1 differ from this runtime" in text and "fix: grag init" in text
+    assert "⚠ 1 differ from this runtime" in text
+    assert "fix: grag init" in [line.strip() for line in text.splitlines()]  # a project skill, not --global-skill
     assert "2 other grag server(s) running  (grag 0.9.0 \u00d71, 0.13.0 \u00d71)" in text and "1 run an older grag" in text
     assert "4 issue(s) above." in text
     assert "lumio.lbdb" not in text and "indexed roots:" not in text and "limits text" not in text
@@ -58,6 +59,11 @@ def test_verbose_lists_servers_full_paths_and_raw_state():
     text = "\n".join(status_view.render(report(), verbose=True))
     assert DB.replace(HOME, "~") in text and "lumio.lbdb" in text and "pid 8" in text
     assert "indexed roots:" in text and "limits text" in text and "source /src/grag/__init__.py" in text
+
+
+def test_a_differing_user_skill_suggests_the_global_fix():
+    user_skill = report(skills=[{"path": f"{HOME}/.claude/skills/grag/SKILL.md", "bundle": "different from this runtime"}])
+    assert "fix: grag init --global-skill" in "\n".join(status_view.render(user_skill))
 
 
 def test_home_is_shortened_with_either_separator():
