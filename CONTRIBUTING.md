@@ -3,6 +3,12 @@
 Thanks for hacking on grag. This document describes the branching model, the PR
 rules, and how a release gets cut and published to PyPI.
 
+Taking part means following the [Code of Conduct](CODE_OF_CONDUCT.md). Report
+vulnerabilities privately as the [security policy](SECURITY.md) describes, not in
+an issue. [ACCESSIBILITY.md](ACCESSIBILITY.md) covers what grag supports for
+assistive technology. Issues and pull requests use the templates in `.github/`;
+questions go to [Discussions](https://github.com/Krokz/grag/discussions).
+
 ## Branching model — Gitflow-lite
 
 Two long-lived branches, plus short-lived working branches.

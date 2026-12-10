@@ -1,0 +1,37 @@
+name: Accessibility problem
+description: Something in grag is hard or impossible to use with your setup.
+labels: ["accessibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        See [ACCESSIBILITY.md](https://github.com/Krokz/grag/blob/main/ACCESSIBILITY.md) for what grag supports today.
+  - type: textarea
+    id: barrier
+    attributes:
+      label: What gets in the way
+      description: What you were trying to do and what stopped you.
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where
+      multiple: true
+      options:
+        - CLI output
+        - Web UI
+        - Documentation site
+        - MCP or REST responses
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Your setup
+      description: For example your screen reader, magnifier, terminal, color settings (such as NO_COLOR), browser and OS.
+  - type: input
+    id: version
+    attributes:
+      label: grag version
+      description: Output of `grag --version`.

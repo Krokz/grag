@@ -1,0 +1,84 @@
+name: Bug report
+description: Something in grag doesn't work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For a security vulnerability, use [private reporting](https://github.com/Krokz/grag/security/advisories/new) instead of an issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands, MCP tool calls or a small repository that shows the problem.
+      placeholder: |
+        1. grag --db ./knowledge.lbdb serve --with-mcp
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: grag version
+      description: Output of `grag --version`.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+        - Windows
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      placeholder: "3.13"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How grag is installed
+      options:
+        - pip
+        - pipx
+        - uv
+        - From source
+        - Other
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where it happens
+      multiple: true
+      options:
+        - CLI
+        - MCP tools
+        - REST API
+        - Web UI
+        - Code or document ingestion
+        - Install or upgrade
+  - type: textarea
+    id: doctor
+    attributes:
+      label: grag doctor --json
+      description: Output of `grag doctor --json`. Remove paths or names you don't want to share.
+      render: json
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error output
+      description: The full error, plus anything relevant from `~/.grag/logs/`.
+      render: text
