@@ -60,6 +60,13 @@ def test_verbose_lists_servers_full_paths_and_raw_state():
     assert "indexed roots:" in text and "limits text" in text and "source /src/grag/__init__.py" in text
 
 
+def test_home_is_shortened_with_either_separator():
+    native = str(Path.home() / ".grag" / "a.lbdb")
+    assert status_view.short(native) == "~" + native[len(HOME):]
+    assert status_view.short(f"{HOME}/.grag/a.lbdb") == "~/.grag/a.lbdb"  # "/" counts on Windows too
+    assert status_view.short(f"{HOME}other/x") == f"{HOME}other/x"  # a sibling folder is not home
+
+
 def test_healthy_setup_reports_no_issues():
     healthy = report(server={**report()["server"], "version": "0.13.0", "servers": []}, indexed_roots={"roots": []},
                      skills=[{"path": f"{HOME}/.claude/skills/grag/SKILL.md", "bundle": "matches this runtime"}],
