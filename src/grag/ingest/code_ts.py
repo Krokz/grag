@@ -221,10 +221,28 @@ def _walk_all(node: Any) -> Iterator[Any]:
         yield from _walk_all(child)
 
 
+def _leading_attributes(node: Any) -> Any | None:
+    """The item's own leading `attributes` child. Newer Rust grammars attach outer
+    attributes and doc comments to the item this way; older ones emit them as
+    preceding siblings."""
+    first = node.named_children[0] if node.named_child_count else None
+    if first is not None and first.type == "attributes" and first.start_byte == node.start_byte:
+        return first
+    return None
+
+
+def _declaration_start_row(node: Any) -> int:
+    attrs = _leading_attributes(node)
+    following = attrs.next_sibling if attrs is not None else None
+    return (following or node).start_point[0]
+
+
 def _signature(node: Any, src: bytes) -> str:
     """First line of the declaration, body trimmed — the tree-sitter analogue
     of code.py's ast-based signature reconstruction."""
-    line = _text(node, src).split("\n", 1)[0].strip()
+    attrs = _leading_attributes(node)
+    start = attrs.end_byte if attrs is not None else node.start_byte
+    line = src[start : node.end_byte].decode("utf-8", "replace").strip().split("\n", 1)[0].strip()
     brace = line.rfind("{")  # one-line decls: drop the inline body
     if brace != -1:
         line = line[:brace].rstrip()
@@ -233,6 +251,7 @@ def _signature(node: Any, src: bytes) -> str:
 
 _XML_TAG = re.compile(r"</?[a-zA-Z][^>]*>")  # C# xmldoc <summary> etc.
 _COMMENT_TYPES = frozenset({"comment", "block_comment", "line_comment"})
+_ATTACHED_DOC_TYPES = frozenset({"line_outer_doc_comment", "block_outer_doc_comment"})
 
 
 def _clean_comment(raw: str) -> str:
@@ -253,8 +272,11 @@ def _docstring(anchor: Any, src: bytes) -> str:
     captured, else ''. Comments must be line-adjacent (a blank line breaks
     the block, so a file-header comment doesn't glue onto a doc comment).
     For export-wrapped declarations `anchor` is the export_statement, which
-    carries the comment."""
-    comments = []
+    carries the comment. Doc comments inside the item's own leading `attributes`
+    (newer Rust grammars) follow any comment block above it."""
+    attrs = _leading_attributes(anchor)
+    attached = [_clean_comment(_text(c, src)) for c in attrs.named_children if c.type in _ATTACHED_DOC_TYPES] if attrs is not None else []
+    comments: list[str] = []
     sib = anchor.prev_named_sibling
     next_start = anchor.start_point[0]
     while sib is not None and sib.type in _COMMENT_TYPES:
@@ -266,9 +288,9 @@ def _docstring(anchor: Any, src: bytes) -> str:
         comments.append(_clean_comment(_text(sib, src)))
         next_start = sib.start_point[0]
         sib = sib.prev_named_sibling
-    if not comments:
+    if not comments and not attached:
         return ""
-    return _XML_TAG.sub("", "\n".join(reversed(comments))).strip()
+    return _XML_TAG.sub("", "\n".join([*reversed(comments), *attached])).strip()
 
 
 def _add_class(
@@ -294,7 +316,7 @@ def _add_class(
             properties={
                 "name": name,
                 "path": rel_path,
-                "line_start": node.start_point[0] + 1,
+                "line_start": _declaration_start_row(node) + 1,
                 "line_end": node.end_point[0] + 1,
                 "signature": _signature(node, src),
                 "docstring": _docstring(anchor, src),
@@ -347,7 +369,7 @@ def _add_function(
             properties={
                 "name": name,
                 "path": rel_path,
-                "line_start": node.start_point[0] + 1,
+                "line_start": _declaration_start_row(node) + 1,
                 "line_end": node.end_point[0] + 1,
                 "signature": signature,
                 "docstring": _docstring(anchor, src),
