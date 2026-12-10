@@ -140,6 +140,12 @@ the failed write, search and restart before adopting the new path. Keep the orig
 `reindex` rebuilds embeddings and does not repair FTS. Never silently replay a
 failed mutation as if its outcome were known.
 
+`index_stale` means an index built by LadybugDB 0.20.x still holds a non-ASCII
+string. One writable open by the current grag rebuilds full-text indexes; a table
+with non-ASCII STRING primary keys needs `grag export` and `grag import` into a new
+file. The first writable open also preserves the pre-upgrade files in
+`<database>.pre-storage-v49-*`; keep them until the upgrade is verified.
+
 ## Verified backup and restore
 
 ```sh

@@ -43,6 +43,10 @@ def is_replay_error(message: str) -> bool:
     # and route it to the same preserve-and-recover-a-copy guidance.
     if "trying to a create a vector with any type" in message:
         return True
+    # LadybugDB 0.22: a WAL whose last record is cut short (a torn tail) can
+    # read past the end of the file instead of failing its checksum.
+    if re.search(r"reading past the end of the file .+?\.(wal|shadow) with size", message):
+        return True
     return bool(re.search(r"\b(wal|shadow)\b", message)) and any(
         word in message for word in ("replay", "corrupt", "checksum")
     )
@@ -232,12 +236,12 @@ def _replay(path: Path, buffer_pool_size: int, *, allow_loss: bool) -> dict:
     from grag.core.engine import Engine
 
     config = GragConfig(db_path=path, embedder=None, buffer_pool_size=buffer_pool_size)
-    with Engine(config, _recover_wal=allow_loss) as engine:
+    with Engine(config, _recover_wal=allow_loss, _preserved=True) as engine:
         tables = _inspect(engine)
         engine.execute_write("CHECKPOINT")
     # A strict reopen must succeed without fallback and retain all observed
     # node/relationship counts. This does not establish application semantics.
-    with Engine(config) as engine:
+    with Engine(config, _preserved=True) as engine:
         if _inspect(engine) != tables:
             raise RecoveryError("Recovered table counts changed after checkpoint/reopen.")
         engine.execute_write("CHECKPOINT")
@@ -245,11 +249,21 @@ def _replay(path: Path, buffer_pool_size: int, *, allow_loss: bool) -> dict:
 
 
 def _worker(args: list[str], *, timeout: float) -> dict:
+    # `python -m` puts the working directory first on sys.path; grag usually
+    # runs from a project checkout, whose inspect.py or json.py would shadow
+    # the standard library. Start the worker from an empty directory.
+    import tempfile
+
+    env = dict(os.environ)
+    if env.get("PYTHONPATH"):  # relative entries would follow the new directory
+        env["PYTHONPATH"] = os.pathsep.join(
+            str(Path(entry).absolute()) for entry in env["PYTHONPATH"].split(os.pathsep) if entry)
     try:
-        result = subprocess.run(  # noqa: S603 — fixed module, argv paths, no shell
-            [sys.executable, "-m", "grag.recovery", *args],
-            capture_output=True, text=True, timeout=timeout, check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="grag-worker-") as cwd:
+            result = subprocess.run(  # noqa: S603 — fixed module, argv paths, no shell
+                [sys.executable, "-m", "grag.recovery", *args],
+                capture_output=True, text=True, timeout=timeout, check=False, cwd=cwd, env=env,
+            )
     except subprocess.TimeoutExpired as exc:
         raise RecoveryError("Recovery worker timed out; preserved inputs remain available.") from exc
     try:
@@ -334,6 +348,71 @@ def recover_database(
             f"Recovery did not complete: {exc}",
             hint=f"Original files were not opened for writes. Preserve {bundle}; see {manifest_path}.",
         ) from exc
+
+
+_HEADER_MAGIC = b"LBUG"
+
+
+def storage_version(path: Path) -> int | None:
+    """The storage version in a database file's header; None if it is not one."""
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(12)
+    except OSError:
+        return None
+    if len(header) < 12 or header[:4] != _HEADER_MAGIC:
+        return None
+    return int.from_bytes(header[4:12], "little")
+
+
+def runtime_storage_version() -> int:
+    """The storage version the installed LadybugDB writes."""
+    from ladybug.database import Database
+
+    from grag.native import prepare_native_runtime
+
+    # On Windows, ladybug's native module loads only after grag's bundled DLLs.
+    prepare_native_runtime()
+    return int(Database.get_storage_version())
+
+
+def preserve_before_storage_upgrade(source: Path, from_version: int, to_version: int, *,
+                                    timeout: float = 300) -> Path:
+    """Snapshot a database before a newer LadybugDB rewrites its storage version.
+
+    The rewrite happens on the first writable open and is one-way: the older
+    runtime refuses the file afterwards. The bundle beside the database holds
+    the verified original files (database.lbdb and its sidecars) and a manifest.
+    """
+    import grag
+
+    source = source.expanduser().absolute().resolve()
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    bundle = source.with_name(f"{source.name}.pre-storage-v{to_version}-{timestamp}-{uuid.uuid4().hex[:8]}")
+    bundle.mkdir(mode=0o700)
+    manifest: dict[str, Any] = {
+        "format": 1, "kind": "storage_upgrade", "source": str(source), "bundle": str(bundle),
+        "created_at": timestamp, "status": "snapshotting",
+        "from_storage_version": from_version, "to_storage_version": to_version,
+        "runtime": {"grag": grag.__version__, "ladybug": importlib.metadata.version("ladybug"),
+                    "python": sys.version.split()[0], "platform": sys.platform},
+        "restore": "With the older grag, copy database.lbdb (and any sidecars) back over the "
+                   "database file under its original name.",
+    }
+    manifest_path = bundle / "manifest.json"
+    _write_json(manifest_path, manifest)
+    snapshot = _worker(["snapshot", str(source), str(bundle)], timeout=timeout)
+    if not snapshot.get("ok"):
+        manifest.update(status="failed", error=snapshot.get("error", "Snapshot failed."))
+        _write_json(manifest_path, manifest)
+        raise RecoveryError(
+            f"Could not preserve the database before its storage upgrade: {manifest['error']}",
+            hint="The database was not opened, so it is unchanged. Stop every server/client using "
+            f"this file and retry; free disk space if the copy ran out. See {manifest_path}.",
+        )
+    manifest.update(status="complete", files=snapshot["files"])
+    _write_json(manifest_path, manifest)
+    return bundle
 
 
 def _main() -> int:

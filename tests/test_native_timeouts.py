@@ -1,4 +1,4 @@
-"""Real native deadlines and completion safety; also run under forced C-API in CI."""
+"""Real native deadlines and completion safety; also run from the installed wheel in CI."""
 from __future__ import annotations
 
 import os
@@ -81,6 +81,36 @@ def test_capi_workaround_preserves_native_limit_and_is_connection_local(monkeypa
     monkeypatch.setattr(native, "version", lambda package: "0.21.0")
     with pytest.raises(ConfigurationError, match="Unverified"):
         configure_query_timeout(a, 1)
+
+
+@pytest.mark.parametrize(("backend", "pybind_available", "refused"), [
+    ("capi", True, True), ("auto", False, True), ("auto", True, False), ("pybind", True, False),
+])
+def test_unverified_capi_backend_is_refused_before_opening(tmp_path, monkeypatch, backend,
+                                                           pybind_available, refused):
+    import ladybug._backend
+
+    from grag import native
+
+    monkeypatch.setattr(native, "version", lambda package: "0.22.0")
+    monkeypatch.setenv("LBUG_PYTHON_BACKEND", backend)
+    monkeypatch.setattr(ladybug._backend, "get_pybind_module", lambda: object() if pybind_available else None)
+    if not refused:
+        native.check_backend()
+        return
+    db = tmp_path / "graph.lbdb"
+    with pytest.raises(ConfigurationError, match="C-API backend is unverified") as error:
+        Engine(GragConfig(db_path=db))
+    assert "LBUG_PYTHON_BACKEND" in error.value.hint
+    assert not db.exists()
+
+
+def test_verified_capi_runtime_is_not_refused(monkeypatch):
+    from grag import native
+
+    monkeypatch.setattr(native, "version", lambda package: "0.20.3")
+    monkeypatch.setenv("LBUG_PYTHON_BACKEND", "capi")
+    native.check_backend()
 
 
 def test_actual_backend_and_nontrivial_read(engine):

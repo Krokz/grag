@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ _TOKEN = re.compile(r"[^\s;,()\[\]{}<>\"'`]+")
 _LOCATION = re.compile(r"(?::\d+(?:[-\u2013]\d+)?)+$|#L\d+(?:-L?\d+)?$")  # hyphen or en dash ranges
 _EXTENSION = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
 _digests: dict[tuple[str, int, int], str] = {}
+_SETTLED_NS = 3_000_000_000  # see _digest
 
 
 def cited_paths(source: str) -> list[str]:
@@ -48,14 +50,21 @@ def _digest(path: Path) -> str | None:
     if not path.is_file() or stat.st_size > MAX_FILE_BYTES:
         return None
     key = (str(path), stat.st_mtime_ns, stat.st_size)
-    if key not in _digests:
+    cached = _digests.get(key)
+    if cached is not None:
+        return cached
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    # A recently modified file can change again without its mtime moving: Windows
+    # advances it about every 15 ms, some filesystems every 1-2 s. Cache only
+    # digests of files that have been quiet for longer than that.
+    if time.time_ns() - stat.st_mtime_ns >= _SETTLED_NS:
         if len(_digests) >= 4096:
             _digests.clear()
-        try:
-            _digests[key] = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            return None
-    return _digests[key]
+        _digests[key] = digest
+    return digest
 
 
 def search_roots(roots: list[str]) -> list[Path]:

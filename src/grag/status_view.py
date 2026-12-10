@@ -35,13 +35,31 @@ class _Style:
         return f"\033[{_CODES[kind]}m{text}\033[0m" if self.enabled else text
 
 
+def _below_home(text: str) -> str | None:
+    """The rest of `text` after the home folder ('' for home itself), or None if outside it.
+    Either separator counts: reports can mix them on Windows."""
+    home = str(Path.home())
+    if text == home:
+        return ""
+    for sep in filter(None, (os.sep, os.altsep)):
+        if text.startswith(home + sep):
+            return text[len(home):]
+    return None
+
+
 def short(path: Any, *, verbose: bool = False) -> str:
     """Home as ~, and UUID-bearing database names cut to their first block."""
     text = str(path)
-    home = str(Path.home())
-    if text == home or text.startswith(home + os.sep):
-        text = "~" + text[len(home):]
+    rest = _below_home(text)
+    if rest is not None:
+        text = "~" + rest
     return text if verbose else _UUID.sub(r"-\1…", text)
+
+
+def _user_level(path: Any) -> bool:
+    """In a dot folder directly under home, such as ~/.claude, rather than a project."""
+    rest = _below_home(str(path))
+    return rest is not None and rest[1:2] == "."
 
 
 def _version_key(value: str) -> tuple:
@@ -180,7 +198,7 @@ def render(report: dict, *, color: bool = False, verbose: bool = False) -> list[
             problems += 1
             for s in groups["differ"]:
                 more("  " + st("warn", short(s["path"], verbose=verbose)))
-            project_level = any(not str(s["path"]).startswith(str(Path.home() / ".")) for s in groups["differ"])
+            project_level = any(not _user_level(s["path"]) for s in groups["differ"])
             more("  " + st("dim", "fix: ") + st("accent", "grag init" if project_level else "grag init --global-skill"))
         for s in groups["other"]:
             text = st("warn", f"⚠ {short(s['path'], verbose=verbose)}: {s.get('bundle', s.get('error', 'unreadable'))}")

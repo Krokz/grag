@@ -15,9 +15,12 @@ Verified LadybugDB value formats (see tests/test_engine_smoke.py):
 
 from __future__ import annotations
 
+import importlib.metadata
+import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -81,7 +84,8 @@ class EngineResult:
 
 
 class Engine:
-    def __init__(self, config: GragConfig, *, _recover_wal: bool = False, read_only: bool = False):
+    def __init__(self, config: GragConfig, *, _recover_wal: bool = False, _preserved: bool = False,
+                 read_only: bool = False):
         self.config = config
         # Validate even model_copy/assignment overrides before opening any file.
         # Like native buffer sizing, this setting belongs to the engine lifetime.
@@ -101,6 +105,13 @@ class Engine:
             parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not parent_existed and os.name != "nt":
                 parent.chmod(0o700)
+        # The first writable open by a newer LadybugDB rewrites the file's
+        # storage version for good; keep the original files before it does.
+        # Private _preserved: a recovery copy whose originals are already kept.
+        self.storage_backup: Path | None = None
+        prepare_native_runtime()
+        if self._db_path is not None and not read_only and not (_recover_wal or _preserved):
+            self.storage_backup = self._preserve_before_storage_upgrade(self._db_path)
         self._db = self._open_db(db_path, config)
         if not read_only:
             self._secure_database_files()
@@ -132,11 +143,11 @@ class Engine:
         self._last_write = 0.0
         self._checkpointer: threading.Thread | None = None
         self._closing = False
-        # LadybugDB >= 0.20.2 exposes a plan-cache kill switch; older runtimes
-        # need the private-cache eviction workaround (see _clear_prepared_cache).
+        # LadybugDB 0.22 fixed cached-plan replays and 0.20.2+ has a kill switch
+        # for them; older runtimes need eviction (see _clear_prepared_cache).
         try:
             self._set_timeout(self._write_conn, 0)
-            self.plan_cache_disabled = self._disable_plan_cache(self._write_conn)
+            self.plan_cache_safe = self._configure_plan_cache(self._write_conn)
             self._preload_extensions()
             if not read_only:
                 if self._retire_native_vector_indexes():
@@ -149,12 +160,35 @@ class Engine:
                     self._db = self._open_db(db_path, config)
                     self._write_conn = lb.Connection(self._db)
                     self._set_timeout(self._write_conn, 0)
-                    self.plan_cache_disabled = self._disable_plan_cache(self._write_conn)
+                    self.plan_cache_safe = self._configure_plan_cache(self._write_conn)
                     self._preload_extensions()
                 self._stamp_version()
+                self._rebuild_rehashed_indexes()
         except BaseException:
             self.close()
             raise
+
+    @staticmethod
+    def _preserve_before_storage_upgrade(path: Path) -> Path | None:
+        from grag.recovery import (
+            preserve_before_storage_upgrade,
+            runtime_storage_version,
+            storage_version,
+        )
+
+        found = storage_version(path)
+        if found is None:
+            return None
+        current = runtime_storage_version()
+        if found >= current:
+            return None
+        bundle = preserve_before_storage_upgrade(path, found, current)
+        logger.warning(
+            "LadybugDB %s upgrades %s from storage version %d to %d; older grag releases cannot open it "
+            "afterwards. The original files are preserved in %s.",
+            importlib.metadata.version("ladybug"), path, found, current, bundle,
+        )
+        return bundle
 
     def _open_db(self, db_path: str, config: GragConfig) -> lb.Database:
         """Strict replay on normal opens; lossy replay is confined to recovery copies."""
@@ -255,14 +289,138 @@ class Engine:
         when a fresh process takes a different first path. Loading here covers
         every path uniformly.
 
-        Tolerant by design: an extension that was never INSTALLed (fully
-        offline) cannot have built an index, so a failed LOAD is safe to skip.
+        A failed LOAD is skipped unless an existing index needs the extension.
+        The cache is keyed by LadybugDB's minor version, so after a minor
+        upgrade (or on a new machine) a database with an FTS index finds its
+        extension uncached; that one is INSTALLed here. Offline, the failure is
+        logged and the affected operations report the unloaded extension.
         Extensions are scoped to the Database, so the write connection's LOAD
         covers the pooled read connections too.
         """
+        needed: set[str] | None = None
         for name in ("FTS", "VECTOR"):
-            with suppress(GragError):
+            try:
                 self._run(self._write_conn, f"LOAD EXTENSION {name}", None)
+                continue
+            except GragError:
+                pass
+            if needed is None:
+                needed = self._index_extensions()
+            if name not in needed:
+                continue
+            logger.warning("Preparing %s extension for this database's indexes: first use may download "
+                           "from extension.ladybugdb.com to ~/.lbdb/extension.", name)
+            try:
+                self._run(self._write_conn, f"INSTALL {name}", None)
+                self._run(self._write_conn, f"LOAD EXTENSION {name}", None)
+            except GragError as exc:
+                logger.warning("%s extension is unavailable (%s); operations on its indexes will fail. "
+                               "Run grag doctor --prepare while online.", name, exc.message)
+
+    # First storage version whose string hash differs from 0.20.x's (LadybugDB#1092).
+    _REHASHED_STORAGE_VERSION = 49
+    _INDEX_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    # Some FTS extension builds list their compile-time jieba dictionary path
+    # (a CI build directory) in SHOW_INDEXES; grag never sets it, so a replayed
+    # definition must not pin that path.
+    _FTS_BUILD_DEFAULTS = re.compile(r",\s*jieba_dict_dir\s*:=\s*'[^']*'")
+
+    def _rebuild_rehashed_indexes(self) -> None:
+        """Rebuild FTS indexes once after LadybugDB changed its string hash.
+
+        LadybugDB 0.20.x placed non-ASCII strings under a different hash, and
+        0.22 refuses those index entries (LadybugDB#1092): searching for a
+        non-ASCII term, or updating a row whose indexed text holds one, fails
+        until the index is rebuilt. FTS indexes are derived, so each is dropped
+        and recreated from its own definition. The definitions are saved in
+        _grag_meta before the first drop, and ``storage_version`` only after
+        the last create, so an interrupted rebuild resumes on the next open.
+        Primary-key indexes cannot be rebuilt in place: tables with non-ASCII
+        keys are reported with the export/import remedy.
+        """
+        from grag.recovery import runtime_storage_version
+
+        current = runtime_storage_version()
+        if current < self._REHASHED_STORAGE_VERSION:
+            return
+        try:
+            done = self._get_meta("storage_version")
+            pending = json.loads(self._get_meta("storage_rebuild_pending") or "{}")
+        except GragError:
+            return  # no _grag_meta: version stamping already logged why
+        if done is not None and int(done) >= self._REHASHED_STORAGE_VERSION:
+            return
+        indexes = self._run(self._write_conn, "CALL SHOW_INDEXES() RETURN *", None).as_dicts()
+        fts = [idx for idx in indexes if str(idx["index_type"]).upper() == "FTS"]
+        unavailable = ("The full-text indexes of %s were not rebuilt for LadybugDB %s (%s); they are "
+                       "rebuilt on a later open. Run grag doctor --prepare while online.")
+        runtime = importlib.metadata.version("ladybug")
+        if any(not idx["extension_loaded"] for idx in fts):
+            logger.warning(unavailable, self.config.db_path, runtime, "FTS extension not loaded")
+            return
+        existing = {f"{idx['table_name']}/{idx['index_name']}" for idx in fts}
+        plan = dict(pending)
+        for idx in fts:
+            table, name = str(idx["table_name"]), str(idx["index_name"])
+            definition = str(idx.get("index_definition") or "").strip().rstrip(";").strip()
+            definition = self._FTS_BUILD_DEFAULTS.sub("", definition)
+            if not definition.upper().startswith("CALL CREATE_FTS_INDEX("):
+                columns = ", ".join(f"'{column}'" for column in idx["property_names"])
+                definition = f"CALL CREATE_FTS_INDEX('{table}', '{name}', [{columns}])"
+            plan[f"{table}/{name}"] = definition
+        for key in list(plan):
+            table, _, name = key.partition("/")
+            if not (self._INDEX_NAME.fullmatch(table) and self._INDEX_NAME.fullmatch(name)):
+                logger.warning("Skipped rebuilding FTS index %s on %s: unexpected name.", name, table)
+                del plan[key]
+        self._set_meta("storage_rebuild_pending", json.dumps(plan, sort_keys=True))
+        try:
+            for key, definition in sorted(plan.items()):
+                table, _, name = key.partition("/")
+                if key in existing:
+                    self.execute_write(f"CALL DROP_FTS_INDEX('{table}', '{name}')")
+                self.execute_write(definition)
+        except GragError as exc:
+            logger.warning(unavailable, self.config.db_path, runtime, exc.message)
+            return
+        finally:
+            self._catalog_generation += 1
+        for table in self._non_ascii_key_tables():
+            logger.warning(
+                "Table %s in %s has non-ASCII STRING primary keys indexed by LadybugDB 0.20.x; looking "
+                "them up fails until the table is rebuilt: grag export, then grag import into a new "
+                "--db file.", table, self.config.db_path)
+        self._set_meta("storage_version", str(current))
+        self._set_meta("storage_rebuild_pending", "{}")
+        if plan:
+            logger.warning("Rebuilt %d full-text index(es) of %s for LadybugDB %s.", len(plan),
+                           self.config.db_path, runtime)
+
+    def _non_ascii_key_tables(self) -> list[str]:
+        tables = self._run(self._write_conn, "CALL SHOW_TABLES() RETURN name, type", None).rows
+        found = []
+        for table, kind in tables:
+            if kind != "NODE" or not self._INDEX_NAME.fullmatch(str(table)):
+                continue
+            info = self._run(self._write_conn, f"CALL TABLE_INFO('{table}') RETURN *", None).as_dicts()
+            key = next((col for col in info if col.get("primary key")), None)
+            if key is None or str(key["type"]) != "STRING":
+                continue
+            count = self._run(self._write_conn, f"MATCH (n:`{table}`) WHERE regexp_matches(n.`{key['name']}`, "
+                              "'[^[:ascii:]]') RETURN count(*)", None).rows[0][0]
+            if count:
+                found.append(str(table))
+        return found
+
+    def _index_extensions(self) -> set[str]:
+        """Extensions the database's existing indexes need (FTS, VECTOR)."""
+        try:
+            indexes = self._run(self._write_conn, "CALL SHOW_INDEXES() RETURN *", None).as_dicts()
+        except GragError:
+            return set()
+        kinds = {"FTS": "FTS", "HNSW": "VECTOR"}
+        return {kinds[str(idx["index_type"]).upper()] for idx in indexes
+                if str(idx["index_type"]).upper() in kinds}
 
     # -- version stamp ---------------------------------------------------------
 
@@ -344,9 +502,9 @@ class Engine:
         QUERY_VECTOR_INDEX, grag's seed shapes) replaying the first execution's
         rows: the FTS seed query text is identical for every search on a table,
         so a warm reader pool would answer every search with the first one's
-        results. The engine disables the plan cache on every connection
-        (0.20.2+) and, on older runtimes, evicts the prepared statements before
-        each read. See tests/test_read_staleness.py.
+        results. LadybugDB 0.22 fixed that; on 0.20.2+ the engine disables the
+        plan cache on every connection and, on older runtimes, evicts the
+        prepared statements before each read. See tests/test_read_staleness.py.
         """
         if self._transaction_owner == threading.get_ident():
             # Introspection and endpoint checks in a mutation must see the
@@ -411,9 +569,9 @@ class Engine:
         instead of updating; a second ``define_schema`` failed the same way;
         every edge after the first of its type collapsed onto the first edge's
         endpoints; a parameterized DELETE (edge pruning) targeted the first
-        row's endpoints. The plan cache is therefore disabled on every
-        connection (0.20.2+ kill switch), with per-statement eviction as the
-        fallback on older runtimes. See
+        row's endpoints. LadybugDB 0.22 fixed that; on 0.20.2+ the plan cache
+        is disabled on every connection (kill switch), with per-statement
+        eviction as the fallback on older runtimes. See
         tests/test_mutate.py::test_upsert_edges_distinct_endpoints_*.
         """
         with self._write_lock:
@@ -519,21 +677,33 @@ class Engine:
                 self._secure_database_files()
 
     # Ladybug's Python layer memoises PreparedStatement objects per (query
-    # text, param types) without bound. With the plan cache disabled that memo
-    # is harmless for correctness but grows with every distinct user Cypher
+    # text, param types) without bound. With a safe plan cache that memo is
+    # harmless for correctness but grows with every distinct user Cypher
     # text on a long-running server, so it is trimmed past this size.
     _PREPARED_MEMO_LIMIT = 256
+    # LadybugDB 0.22.0 fixed the cached-plan replays the kill switch guarded
+    # against (LadybugDB#1158, #1161, #1169, #1259); grag's full suite and a
+    # repeated parameterized QUERY_FTS_INDEX pass with its plan cache on.
+    _TRUSTED_PLAN_CACHE = (0, 22, 0)
 
-    def _disable_plan_cache(self, conn: lb.Connection) -> bool:
-        """Turn off LadybugDB's cached-physical-plan fast path on `conn`.
+    @classmethod
+    def _plan_cache_trusted(cls) -> bool:
+        return _version_tuple(importlib.metadata.version("ladybug")) >= cls._TRUSTED_PLAN_CACHE
 
+    def _configure_plan_cache(self, conn: lb.Connection) -> bool:
+        """Make LadybugDB's cached-physical-plan fast path safe on `conn`.
+
+        From 0.22.0 the cache is left on. Before that,
         ``enable_cached_prepared_statement`` (0.20.2+) is the upstream kill
         switch for the class of bugs behind LadybugDB/ladybug#841/#870/#877:
         a re-executed parameterized statement replaying its first execution's
-        state. With it set to ``'none'`` every execution maps a fresh plan and
-        no private-internals eviction is needed. Returns False on runtimes
-        that do not know the setting (the fallback path handles them).
+        state. With it set to ``'none'`` every execution maps a fresh plan.
+        Either way only the Python memo's catalog re-bind and trim remain.
+        Returns False on runtimes that do not know the setting (the fallback
+        path evicts every prepared statement instead).
         """
+        if self._plan_cache_trusted():
+            return True
         try:
             self._run(conn, "CALL enable_cached_prepared_statement='none'", None)
         except CypherError:
@@ -547,8 +717,8 @@ class Engine:
     def _clear_prepared_cache(self, conn: lb.Connection) -> None:
         """Keep a connection's prepared-statement memo from replaying stale plans.
 
-        With the plan cache disabled at the engine level (0.20.2+), cached
-        entries are safe to reuse — only their unbounded growth is a concern,
+        With a safe plan cache (trusted from 0.22.0, switched off on 0.20.2+),
+        cached entries are safe to reuse — only their unbounded growth is a concern,
         so the memo is trimmed best-effort once it passes _PREPARED_MEMO_LIMIT.
 
         Fallback (older runtimes): drop every cached prepared statement before
@@ -562,7 +732,7 @@ class Engine:
         cache = getattr(conn, "_pybind_implicit_prepared_cache", None)
         lock = getattr(conn, "_prepared_cache_lock", None)
         catalog_current = self._prepared_catalog.get(conn) == self._catalog_generation
-        if self.plan_cache_disabled and catalog_current:
+        if self.plan_cache_safe and catalog_current:
             if cache is not None and lock is not None:
                 with suppress(Exception):
                     if len(cache) > self._PREPARED_MEMO_LIMIT:
@@ -573,7 +743,7 @@ class Engine:
                 "LadybugDB query safety check failed: the runtime does not "
                 "expose the prepared-statement cache internals grag requires; "
                 "refusing the query to prevent cached-plan data corruption.",
-                hint="Install the verified runtime with: pip install 'ladybug==0.20.3'.",
+                hint="Install the verified runtime with: pip install 'ladybug==0.22.3'.",
             )
         self._evict_prepared(cache, lock)
         self._prepared_catalog[conn] = self._catalog_generation
@@ -643,11 +813,21 @@ class Engine:
                 from grag.core.errors import IndexConsistencyError
 
                 raise IndexConsistencyError(str(exc)) from exc
+            if "stale string primary-key hash index entry" in str(exc):
+                from grag.core.errors import StaleIndexError
+
+                raise StaleIndexError(str(exc)) from exc
             if str(exc).startswith("Buffer manager exception:") and "buffer pool is full" in str(exc):
                 from grag.core.errors import ResourceLimitError
 
                 raise ResourceLimitError("native_buffer_bytes", self.config.buffer_pool_size,
                     hint="Narrow the query/labels/hops or restart with more GRAG_BUFFER_POOL_MB if the machine has capacity. The default is 256 MiB; this is a memory limit, not a Cypher syntax error.") from exc
+            if "but its extension is not loaded" in str(exc):
+                raise CypherError(
+                    str(exc),
+                    hint="This table's index needs a LadybugDB extension that is not cached. Run grag doctor "
+                    "--prepare while online, then restart grag. Keep the database and sidecars.",
+                ) from exc
             raise CypherError(
                 str(exc),
                 hint="Check Cypher syntax and confirm table/property names via describe_schema.",
@@ -686,8 +866,8 @@ class Engine:
                     conn = lb.Connection(self._db)
                     try:
                         self._set_timeout(conn, 0)
-                        if self.plan_cache_disabled:
-                            self._disable_plan_cache(conn)
+                        if self.plan_cache_safe:
+                            self._configure_plan_cache(conn)
                     except BaseException:
                         self._configured_timeouts.pop(conn, None)
                         conn.close()
@@ -708,6 +888,7 @@ class Engine:
         return {"backend": connection_backend(self._write_conn), "version": version("ladybug"),
                 "statement_timeout_ms": self._statement_timeout_ms,
                 "timeout_mode": "native", "completion_timeout_ms": 0,
+                "plan_cache": ("on" if self._plan_cache_trusted() else "off") if self.plan_cache_safe else "evict",
                 "writer_state": "reopen_required" if self._writer_recovery_required else "ready"}
 
     # Continuous writes never go quiet; checkpoint at least this often anyway.
