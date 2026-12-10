@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONFAULTHANDLER: "1"
+
 jobs:
   wheel:
     name: Clean wheel (${{ matrix.os }})

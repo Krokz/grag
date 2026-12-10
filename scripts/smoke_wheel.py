@@ -121,6 +121,8 @@ def main() -> None:
         home.mkdir()
         # Keep OS bootstrapping variables; exclude project/provider/cache settings.
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GRAG_", "PYTHON", "HF_", "FASTEMBED", "TREE_SITTER", "LBUG_"))}
+        if os.environ.get("PYTHONFAULTHANDLER"):
+            env["PYTHONFAULTHANDLER"] = os.environ["PYTHONFAULTHANDLER"]
         system = str(Path(env.get("SystemRoot", "C:/Windows")) / "System32") if os.name == "nt" else "/usr/bin:/bin"
         env.update(HOME=str(home), USERPROFILE=str(home), XDG_CACHE_HOME=str(home / "cache"),
                    LOCALAPPDATA=str(home / "local"), APPDATA=str(home / "roaming"),

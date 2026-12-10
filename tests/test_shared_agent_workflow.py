@@ -65,6 +65,8 @@ async def shared_workflow(root):
         env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     if os.environ.get("TMPDIR"):
         env["TMPDIR"] = os.environ["TMPDIR"]
+    if os.environ.get("PYTHONFAULTHANDLER"):
+        env["PYTHONFAULTHANDLER"] = os.environ["PYTHONFAULTHANDLER"]
     if os.environ.get("LBUG_PYTHON_BACKEND"):
         env["LBUG_PYTHON_BACKEND"] = os.environ["LBUG_PYTHON_BACKEND"]
     http = build_opener(ProxyHandler({}))

@@ -6,6 +6,9 @@ on:
   push:
     branches: [main, dev]
 
+env:
+  PYTHONFAULTHANDLER: "1"
+
 jobs:
   test:
     name: pytest (py${{ matrix.python-version }}, ${{ matrix.os }})
