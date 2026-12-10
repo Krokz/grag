@@ -68,32 +68,44 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Fetch LadybugDB extensions (cache-busting; verify build generation)
+      - name: Fetch LadybugDB extensions (cache-busting; verify content hash)
         # FTS/VECTOR are downloaded from extension.ladybugdb.com on first use and
         # keyed by MINOR version (v0.20.0/), so a republish for a new patch wheel
         # replaces them in place. After the 0.20.2 republish Cloudflare edges kept
-        # serving the old binaries to some runners (cache HIT, ETag 6a9306b5…)
-        # and the new ones to others (ETag 6a975e…); a wheel/extension mismatch
-        # segfaults inside ladybug. Fetch with a cache-busting query so the edge
-        # revalidates, insist on the current generation, and pre-place the files
-        # — ladybug's INSTALL leaves an existing file alone.
+        # serving the old binaries to some runners and the new ones to others; a
+        # wheel/extension mismatch segfaults inside ladybug. The CDN also
+        # re-uploads identical bytes under new ETags, so pin each binary's
+        # SHA-256, fetch with a cache-busting query so the edge revalidates, and
+        # pre-place the files — ladybug's INSTALL leaves an existing file alone.
         shell: bash
         run: |
           case "${{ runner.os }}" in
             Linux) plat=linux_amd64 ;; macOS) plat=osx_arm64 ;; Windows) plat=win_amd64 ;;
           esac
+          expected() {
+            case "$1" in
+              linux_amd64/fts) echo 20ae75581a4515d59e945974dfd2e154944b9990ce5865a5eb9dfe2b13176ad6 ;;
+              linux_amd64/vector) echo b8b17e0fea13d84208aeb7d4752771e3d86b8c5f1ce1713210b1db4297929450 ;;
+              osx_arm64/fts) echo 26982d5f0bc7ec5a1514dc9a812cb1955db153f8b0d985116f0d9ebfe07c05fc ;;
+              osx_arm64/vector) echo bbf21d28370ef9827703a816bebe54ad5cfad4a9c5ff551591cf67923fc3a6b1 ;;
+              win_amd64/fts) echo 89c8048859876612fbbe126e0adf7c36ebcb785f89a9bb4243f3b20826123a0e ;;
+              win_amd64/vector) echo 1dd860ff1ffab9c1170a96d285e8dd65551ccacd501955b94860381d4ca1029c ;;
+            esac
+          }
+          digest() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
           base="$HOME/.lbdb/extension/0.20.0/$plat"
           for ext in fts vector; do
             mkdir -p "$base/$ext"
+            file="$base/$ext/lib$ext.lbug_extension"
+            want=$(expected "$plat/$ext")
             ok=0
             for attempt in 1 2 3 4 5 6; do
               url="https://extension.ladybugdb.com/v0.20.0/$plat/$ext/lib$ext.lbug_extension?bust=$RANDOM$RANDOM$attempt"
-              if curl -fsSL "$url" -D hdr.txt -o "$base/$ext/lib$ext.lbug_extension" \
-                 && grep -qiE '^etag: "6a975e' hdr.txt; then ok=1; break; fi
-              echo "attempt $attempt: $(grep -i '^etag' hdr.txt | tr -d '\r')"; sleep $((attempt * 5))
+              if curl -fsSL "$url" -o "$file" && [ "$(digest "$file")" = "$want" ]; then ok=1; break; fi
+              echo "attempt $attempt: sha256 $(digest "$file" 2>/dev/null)"; sleep $((attempt * 5))
             done
-            [ "$ok" = 1 ] || { echo "::error::CDN kept serving a pre-0.20.2 $ext extension for $plat"; exit 1; }
-            echo "$ext: $(grep -i '^etag' hdr.txt | tr -d '\r') $(wc -c < "$base/$ext/lib$ext.lbug_extension") bytes"
+            [ "$ok" = 1 ] || { echo "::error::CDN served an unexpected $ext extension build for $plat"; exit 1; }
+            echo "$ext: sha256 $want $(wc -c < "$file") bytes"
           done
 
       - name: Warm LadybugDB extensions (with retries)
