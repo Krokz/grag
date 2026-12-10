@@ -3,6 +3,7 @@
 __pycache__/
 *.pyc
 *.lbdb
+!tests/fixtures/storage/*.lbdb
 *.wal
 *.ses
 dist/
