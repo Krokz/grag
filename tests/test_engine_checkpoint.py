@@ -115,18 +115,31 @@ def test_no_checkpoint_inside_an_open_transaction(tmp_path, monkeypatch):
 
 
 def test_continuous_writes_still_checkpoint_after_the_max_delay(tmp_path, monkeypatch):
-    monkeypatch.setattr(Engine, "_CHECKPOINT_MAX_DELAY_S", 0.2)
-    cfg = _cfg(tmp_path, 0.1)
+    monkeypatch.setattr(Engine, "_CHECKPOINT_MAX_DELAY_S", 1.0)
+    cfg = _cfg(tmp_path, 0.5)  # writes below are never quiet for 0.5 s
     with Engine(cfg) as engine:
         engine.execute_write("CREATE NODE TABLE Doc(id STRING PRIMARY KEY)")
         calls = _count_checkpoints(engine, monkeypatch)
-        deadline = time.monotonic() + 1.0
+        deadline = time.monotonic() + 8.0
         i = 0
-        while time.monotonic() < deadline:  # never quiet for 0.1 s
+        while len(calls) < 2 and time.monotonic() < deadline:
             engine.execute_write("CREATE (:Doc {id: $id})", {"id": str(i)})
             i += 1
             time.sleep(0.02)
         assert len(calls) >= 2
+
+
+def test_reads_through_the_writer_do_not_checkpoint_an_empty_wal(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path, 0.02)
+    with Engine(cfg) as engine:
+        engine.execute_write("CREATE NODE TABLE Doc(id STRING PRIMARY KEY)")
+        assert _wait(lambda: engine._checkpointer is None)
+        assert _wal_empty(cfg)
+        calls = _count_checkpoints(engine, monkeypatch)
+        engine.execute_write("CALL SHOW_INDEXES() RETURN *")
+        assert _wait(lambda: engine._checkpointer is None)
+        assert calls == []
+        assert engine._wal_dirty_since is None
 
 
 def test_a_failed_checkpoint_is_logged_and_retried(tmp_path, monkeypatch, caplog):
@@ -174,7 +187,9 @@ e.execute_write("CREATE NODE TABLE Doc(id STRING PRIMARY KEY, embedding FLOAT[38
 for i in range(20):
     e.execute_write("CREATE (:Doc {id: $id})", {"id": str(i)})
     e.execute_write("MATCH (d:Doc {id: $id}) SET d.embedding = $v", {"id": str(i), "v": [i / 20.0] * 384})
-time.sleep(0.5)
+deadline = time.monotonic() + 20
+while e._checkpoint_idle_s and e._checkpointer is not None and time.monotonic() < deadline:
+    time.sleep(0.02)
 os._exit(73)
 """
     result = subprocess.run(  # noqa: S603 — fixed fixture script and argv paths

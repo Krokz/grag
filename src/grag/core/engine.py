@@ -763,7 +763,11 @@ class Engine:
                     return
                 if self._closing:
                     continue
-                self._run(self._write_conn, "CHECKPOINT", None)
+                # Reads routed through the writer mark activity too; an empty
+                # WAL has nothing to flush, so don't hold writers for it.
+                wal = Path(f"{self._db_path}.wal")
+                if wal.exists() and wal.stat().st_size > 0:
+                    self._run(self._write_conn, "CHECKPOINT", None)
                 failures = 0
                 with self._checkpoint_cv:
                     self._wal_dirty_since = None
