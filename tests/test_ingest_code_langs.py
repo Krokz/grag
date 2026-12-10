@@ -233,6 +233,13 @@ def test_rust(graph):
     assert {"greet", "area", "top_level", "nested"} <= set(fns)
     assert fns["greet"]["is_method"] is True and fns["greet"]["doc"] == "greet"
     assert fns["greet"]["id"].endswith("#Greeter.greet")
+    # doc comments stay out of signatures and line ranges whichever grammar attaches them
+    assert engine.execute(
+        "MATCH (f:Function) WHERE f.path ENDS WITH 'lib.rs' AND f.name = 'greet' RETURN f.signature, f.line_start"
+    ).rows == [["pub fn greet(&self, name: &str) -> String", 8]]
+    assert engine.execute(
+        "MATCH (c:Class) WHERE c.path ENDS WITH 'lib.rs' AND c.name = 'Greeter' RETURN c.docstring, c.signature, c.line_start"
+    ).rows == [["Doc", "pub struct Greeter", 4]]
     assert fns["nested"]["id"].endswith("#inner.nested")
     # impl methods link to the same-file struct
     linked = engine.execute(
