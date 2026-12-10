@@ -369,6 +369,10 @@ def runtime_storage_version() -> int:
     """The storage version the installed LadybugDB writes."""
     from ladybug.database import Database
 
+    from grag.native import prepare_native_runtime
+
+    # On Windows, ladybug's native module loads only after grag's bundled DLLs.
+    prepare_native_runtime()
     return int(Database.get_storage_version())
 
 
