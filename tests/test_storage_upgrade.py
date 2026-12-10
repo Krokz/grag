@@ -107,7 +107,9 @@ FTS_DASH = "CALL QUERY_FTS_INDEX('Note', 'grag_fts__Note', '—') RETURN node.id
 
 
 def _fts_definitions(engine: Engine) -> list[str]:
-    return [row["index_definition"] for row in engine.execute("CALL SHOW_INDEXES() RETURN *").as_dicts()
+    # The Linux extension also reports its built-in jieba dictionary path.
+    return [Engine._FTS_BUILD_DEFAULTS.sub("", row["index_definition"])
+            for row in engine.execute("CALL SHOW_INDEXES() RETURN *").as_dicts()
             if row["index_type"] == "FTS"]
 
 
@@ -178,3 +180,11 @@ def test_new_and_current_databases_are_not_preserved(tmp_path):
     with Engine(GragConfig(db_path=db)) as engine:
         assert engine.storage_backup is None
     assert _bundles(db) == []
+
+
+def test_replayed_fts_definition_drops_the_extension_build_dictionary_path():
+    linux = ("CALL CREATE_FTS_INDEX('Note', 'grag_fts__Note', ['title', 'body'], stemmer := 'english', "
+             "stopWords := 'default', jieba_dict_dir := '/Users/runner/work/ladybug/ladybug/extension/fts/build/dict');")
+    assert Engine._FTS_BUILD_DEFAULTS.sub("", linux) == (
+        "CALL CREATE_FTS_INDEX('Note', 'grag_fts__Note', ['title', 'body'], stemmer := 'english', "
+        "stopWords := 'default');")

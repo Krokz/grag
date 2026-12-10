@@ -320,6 +320,10 @@ class Engine:
     # First storage version whose string hash differs from 0.20.x's (LadybugDB#1092).
     _REHASHED_STORAGE_VERSION = 49
     _INDEX_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    # Some FTS extension builds list their compile-time jieba dictionary path
+    # (a CI build directory) in SHOW_INDEXES; grag never sets it, so a replayed
+    # definition must not pin that path.
+    _FTS_BUILD_DEFAULTS = re.compile(r",\s*jieba_dict_dir\s*:=\s*'[^']*'")
 
     def _rebuild_rehashed_indexes(self) -> None:
         """Rebuild FTS indexes once after LadybugDB changed its string hash.
@@ -359,6 +363,7 @@ class Engine:
         for idx in fts:
             table, name = str(idx["table_name"]), str(idx["index_name"])
             definition = str(idx.get("index_definition") or "").strip().rstrip(";").strip()
+            definition = self._FTS_BUILD_DEFAULTS.sub("", definition)
             if not definition.upper().startswith("CALL CREATE_FTS_INDEX("):
                 columns = ", ".join(f"'{column}'" for column in idx["property_names"])
                 definition = f"CALL CREATE_FTS_INDEX('{table}', '{name}', [{columns}])"
