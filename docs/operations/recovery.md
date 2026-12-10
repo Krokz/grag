@@ -114,7 +114,7 @@ types. Keep the original database if its omitted state matters.
 ## Recover a database that cannot open
 
 A running server checkpoints its WAL into the database file a few seconds after writes go
-quiet (`GRAG_CHECKPOINT_IDLE_S`), so after a crash or power loss only the last few seconds
+quiet (`GRAG_CHECKPOINT_IDLE_S`), so after a crash only the last few seconds
 of writes need replay. On LadybugDB 0.20.x a WAL holding embedding writes cannot be
 replayed at all, so a crash inside that window still needs the steps below.
 
