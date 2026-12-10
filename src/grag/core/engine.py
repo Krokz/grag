@@ -19,6 +19,7 @@ import logging
 import os
 import queue
 import threading
+import time
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -121,6 +122,16 @@ class Engine:
         self._readers: queue.Queue = queue.Queue()
         self._readers_created = 0
         self._readers_lock = threading.Lock()
+        # Idle WAL checkpoints (see _checkpoint_loop). The condition guards the
+        # fields below; lock order is always _write_lock before it.
+        self._checkpoint_idle_s = (
+            0.0 if read_only or self._db_path is None else float(config.checkpoint_idle_s)
+        )
+        self._checkpoint_cv = threading.Condition()
+        self._wal_dirty_since: float | None = None
+        self._last_write = 0.0
+        self._checkpointer: threading.Thread | None = None
+        self._closing = False
         # LadybugDB >= 0.20.2 exposes a plan-cache kill switch; older runtimes
         # need the private-cache eviction workaround (see _clear_prepared_cache).
         try:
@@ -134,6 +145,7 @@ class Engine:
                     # session before any user writes can enter a new WAL.
                     self._run(self._write_conn, "CHECKPOINT", None)
                     self.close()
+                    self._closing = False
                     self._db = self._open_db(db_path, config)
                     self._write_conn = lb.Connection(self._db)
                     self._set_timeout(self._write_conn, 0)
@@ -154,11 +166,14 @@ class Engine:
             kwargs["read_only"] = True
         if self.wal_recovered:
             kwargs["throw_on_wal_replay_failure"] = False
+        if config.wal_checkpoint_bytes and not self.read_only:
+            kwargs["checkpoint_threshold"] = config.wal_checkpoint_bytes
         try:
             try:
                 return lb.Database(db_path, **kwargs)
             except TypeError:
                 kwargs.pop("buffer_pool_size")
+                kwargs.pop("checkpoint_threshold", None)
                 return lb.Database(db_path, **kwargs)
         except Exception as exc:
             if db_path == ":memory:" or not is_replay_error(str(exc)):
@@ -315,6 +330,7 @@ class Engine:
         )
         self._clear_prepared_write_cache()
         self._run(self._write_conn, cypher, {"k": key, "v": value})
+        self._note_write()
 
     # -- execution -------------------------------------------------------------
 
@@ -427,6 +443,7 @@ class Engine:
             finally:
                 # Ladybug creates the WAL lazily on the first write.
                 self._secure_database_files()
+                self._note_write()
 
     @contextmanager
     def serialized_writes(self) -> Iterator[None]:
@@ -693,7 +710,82 @@ class Engine:
                 "timeout_mode": "native", "completion_timeout_ms": 0,
                 "writer_state": "reopen_required" if self._writer_recovery_required else "ready"}
 
+    # Continuous writes never go quiet; checkpoint at least this often anyway.
+    _CHECKPOINT_MAX_DELAY_S = 30.0
+
+    def _note_write(self) -> None:
+        """Record write activity and make sure a checkpoint will follow it."""
+        if not self._checkpoint_idle_s:
+            return
+        now = time.monotonic()
+        with self._checkpoint_cv:
+            self._last_write = now
+            if self._wal_dirty_since is None:
+                self._wal_dirty_since = now
+            if self._checkpointer is None and not self._closing:
+                self._checkpointer = threading.Thread(
+                    target=self._checkpoint_loop, name="grag-checkpoint", daemon=True
+                )
+                self._checkpointer.start()
+
+    def _checkpoint_loop(self) -> None:
+        """Checkpoint the WAL once writes go quiet, then exit.
+
+        A crash replays only the WAL written since the last checkpoint, and
+        LadybugDB 0.20.x cannot replay its own embedding records at all, so a
+        long-lived server must not leave weeks of writes in the WAL. The thread
+        exists only while writes are pending: an engine that is never written,
+        or never closed, does not keep one alive.
+        """
+        idle = self._checkpoint_idle_s
+        max_delay = max(idle, self._CHECKPOINT_MAX_DELAY_S)
+        retry_at = 0.0
+        failures = 0
+        while True:
+            with self._checkpoint_cv:
+                while True:
+                    if self._closing or self._wal_dirty_since is None:
+                        self._checkpointer = None
+                        return
+                    due = max(retry_at, min(self._last_write + idle, self._wal_dirty_since + max_delay))
+                    wait = due - time.monotonic()
+                    if wait <= 0:
+                        break
+                    self._checkpoint_cv.wait(wait)
+            # Writers hold the lock per statement or per transaction; recheck
+            # for close at least once a second while waiting for it.
+            if not self._write_lock.acquire(timeout=1.0):
+                continue
+            try:
+                if self._writer_recovery_required:
+                    with self._checkpoint_cv:
+                        self._checkpointer = None
+                    return
+                if self._closing:
+                    continue
+                # Reads routed through the writer mark activity too; an empty
+                # WAL has nothing to flush, so don't hold writers for it. After
+                # a failure, retry regardless of what the file looks like.
+                wal = Path(f"{self._db_path}.wal")
+                if failures or (wal.exists() and wal.stat().st_size > 0):
+                    self._run(self._write_conn, "CHECKPOINT", None)
+                failures = 0
+                with self._checkpoint_cv:
+                    self._wal_dirty_since = None
+            except Exception:
+                failures += 1
+                retry_at = time.monotonic() + min(60.0, idle * 2.0**failures)
+                logger.warning("WAL checkpoint failed (attempt %d); will retry", failures, exc_info=True)
+            finally:
+                self._write_lock.release()
+
     def close(self) -> None:
+        with self._checkpoint_cv:
+            self._closing = True
+            checkpointer = self._checkpointer
+            self._checkpoint_cv.notify_all()
+        if checkpointer is not None and checkpointer is not threading.current_thread():
+            checkpointer.join()
         self.code_parse_cache.clear()
         # Flush the WAL to the main database file so that if the process is
         # restarted immediately there is no WAL to replay (and no replay failure
