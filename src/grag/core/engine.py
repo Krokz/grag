@@ -166,11 +166,14 @@ class Engine:
             kwargs["read_only"] = True
         if self.wal_recovered:
             kwargs["throw_on_wal_replay_failure"] = False
+        if config.wal_checkpoint_bytes and not self.read_only:
+            kwargs["checkpoint_threshold"] = config.wal_checkpoint_bytes
         try:
             try:
                 return lb.Database(db_path, **kwargs)
             except TypeError:
                 kwargs.pop("buffer_pool_size")
+                kwargs.pop("checkpoint_threshold", None)
                 return lb.Database(db_path, **kwargs)
         except Exception as exc:
             if db_path == ":memory:" or not is_replay_error(str(exc)):

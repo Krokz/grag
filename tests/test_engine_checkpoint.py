@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from importlib.metadata import version
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -138,6 +139,21 @@ def test_a_failed_checkpoint_is_logged_and_retried(tmp_path, monkeypatch, caplog
         assert calls == ["CHECKPOINT", "CHECKPOINT"]
         assert "WAL checkpoint failed (attempt 1)" in caplog.text
         assert engine._wal_dirty_since is None
+
+
+def test_wal_size_threshold_checkpoints_at_commit(tmp_path):
+    threshold = 64 * 1024
+    cfg = _cfg(tmp_path, 0).model_copy(update={"wal_checkpoint_bytes": threshold})
+    sizes = []
+    with Engine(cfg) as engine:
+        setting = engine.execute("CALL current_setting('checkpoint_threshold') RETURN *").rows
+        assert setting == [[str(threshold)]]
+        engine.execute_write("CREATE NODE TABLE Doc(id STRING PRIMARY KEY, embedding FLOAT[384])")
+        for i in range(60):  # ~3 KB of WAL per row
+            engine.execute_write("CREATE (:Doc {id: $id, embedding: $v})", {"id": str(i), "v": [0.5] * 384})
+            sizes.append(_wal(cfg).stat().st_size if _wal(cfg).exists() else 0)
+    assert max(sizes) < 2 * threshold
+    assert any(after < before for before, after in pairwise(sizes))
 
 
 @pytest.mark.parametrize("idle", [0.05, 0])
