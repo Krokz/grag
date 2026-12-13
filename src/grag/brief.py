@@ -454,7 +454,41 @@ def sync(client: GraphClient, out: Path) -> dict:
         written.append(str(path))
     (out / "INDEX.md").write_text(render_index([i for i in items if i["id"] in dict(records)], link=True),
                                   encoding="utf-8")
-    return {"index": str(out / "INDEX.md"), "records": len(written), "checked_at": checked, "pointer": POINTER}
+    removed = _prune_pages(out, {Path(path) for path in written})
+    return {"index": str(out / "INDEX.md"), "records": len(written), "removed": removed,
+            "checked_at": checked, "pointer": POINTER}
+
+
+_PAGE = re.compile(r"^[A-Za-z0-9._-]+-([0-9a-f]{8})\.md$")
+
+
+def _managed_page(path: Path) -> bool:
+    """True only for a page sync wrote: its name's digest matches the record ID on its
+    second line, and that ID's label is the folder it sits in. User files never match."""
+    match = _PAGE.match(path.name)
+    if not match:
+        return False
+    try:
+        with path.open(encoding="utf-8") as handle:
+            handle.readline()
+            second = handle.readline()
+    except (OSError, UnicodeDecodeError):
+        return False
+    node_id = second.split("`", 2)[1] if second.startswith("`") and second.count("`") >= 2 else ""
+    return (bool(node_id) and hashlib.sha256(node_id.encode()).hexdigest()[:8] == match.group(1)
+            and node_id.split(":", 1)[0] == path.parent.name)
+
+
+def _prune_pages(out: Path, keep: set[Path]) -> int:
+    """Remove pages of records that left current evidence (retired, superseded, deleted),
+    so a stale page is never discoverable beside the index."""
+    removed = 0
+    for path in out.glob("*/*.md"):
+        if path not in keep and _managed_page(path):
+            with suppress(OSError):
+                path.unlink()
+                removed += 1
+    return removed
 
 
 def _session_state(session_id: str) -> Path:
