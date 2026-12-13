@@ -402,6 +402,11 @@ class SearchRequest(ReadPolicy):
     # only) in SearchResponse.similarity. Fused RRF scores are rank-based and
     # cannot be thresholded; push delivery needs an absolute confidence signal.
     similarity: bool = False
+    # Experimental, opt-in: the caller states it wants the implementation. Ranks a
+    # separate Function-only list next to the ordinary mixed list and, at selection
+    # only, keeps the mixed lead and adds one Function (preferring one a top mixed
+    # document section mentions). Same top_k and budget. Ignored with labels.
+    intent: Literal["implementation"] | None = None
 
 
 class ScoredNode(BaseModel):
@@ -476,6 +481,8 @@ class SearchResponse(RetrievalMetadata):
     # return are absent. Added after measurement, so token estimates exclude it.
     similarity: dict[str, float] | None = None
     similarity_model: str | None = None  # the embedding model that produced them
+    # Only with SearchRequest.intent: seed ID -> why the pairing selection placed it.
+    selection: dict[str, str] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unrequested_similarity(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:

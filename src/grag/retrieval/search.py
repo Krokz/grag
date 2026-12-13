@@ -14,6 +14,8 @@ import logging
 import math
 import re
 import weakref
+from collections.abc import Callable
+from contextlib import suppress
 from typing import Any, Literal
 
 from grag.config import GragConfig
@@ -30,6 +32,7 @@ from grag.core.types import (
     Subgraph,
     fts_index_name,
     merge_subgraphs,
+    split_node_id,
 )
 from grag.retrieval.lexical import rank_lexical
 from grag.retrieval.packing import (
@@ -178,6 +181,11 @@ def search_knowledge(
     label_hits_omitted = len(ordered) - len(label_hits)
     trace.lap("vector")
     fused = _promote_exact_identifiers(_rrf_fuse({"fts": fts_list, "vector": vec_list}), req.query)
+    selection: dict[str, str] = {}
+    if req.intent == "implementation" and not req.labels and req.query.strip():
+        fused, selection = _pair_implementation(
+            engine, req.query, fused, tables, text_properties, pk, top_k,
+            eligible=eligible, evidence_now=now if req.evidence == "current" else None, trace=trace)
     seeds = _diversify(fused, top_k, config.search_label_cap)
     trace.lap("fusion")
     if req.evidence == "current" and req.query.strip():
@@ -221,6 +229,7 @@ def search_knowledge(
         label_hits_omitted=label_hits_omitted,
         unknown_labels=unknown_labels,
         surface=surface,
+        selection={k: v for k, v in selection.items() if k in {s.node.id for s in seeds}},
     )
     if req.similarity:
         cosine: dict[str, float] = {}
@@ -246,6 +255,82 @@ def search_knowledge(
         trace.set("response_token_estimate", response.response_token_estimate)
     trace.finish()
     return response
+
+
+# ---------------------------------------------------------------------------
+# Experimental implementation intent (opt-in)
+# ---------------------------------------------------------------------------
+
+_DOC_SEED_LABELS = frozenset({"Section", "Chunk", "Document"})
+
+
+def _pair_implementation(
+    engine: Engine, query: str, mixed: list[ScoredNode], tables: list[str], text_properties: dict[str, list[str]],
+    pk: dict[str, str], top_k: int, *, eligible: Callable[[ScoredNode], bool], evidence_now: dt.datetime | None,
+    trace: Recorder,
+) -> tuple[list[ScoredNode], dict[str, str]]:
+    """Rank a Function-only list independently of the mixed list and combine them only here.
+
+    Keeps the strongest mixed lead first. Then adds one Function: the best-ranked one in the
+    Function list that a document section among the mixed top_k mentions (a MENTIONS_FUNCTION
+    edge written at docs ingest), placed with that section; else the Function list's first.
+    The rest keeps mixed order, deduplicated. One extra FTS query and ranking pass; the
+    caller's top_k and token budget are unchanged. Uses no evaluation data."""
+    if "Function" not in tables or not mixed:
+        return mixed, {}
+    reasons = {mixed[0].node.id: "mixed_lead"}
+    if mixed[0].node.label == "Function":
+        trace.set("pairing", {"skipped": "mixed lead is a Function"})
+        return mixed, reasons
+    function_k = candidate_quota(["Function"], max(32, 4 * top_k))
+    functions = _fts_seeds(engine, "Function", query, function_k, pk, cols=text_properties["Function"],
+                           evidence_now=evidence_now)
+    functions = rank_lexical(engine, [s for s in functions if eligible(s)], query,
+                             {"Function": text_properties["Function"]})
+    if not functions:
+        trace.set("pairing", {"skipped": "no Function candidate"})
+        return mixed, reasons
+    docs = [s for s in mixed[:top_k] if s.node.label in _DOC_SEED_LABELS]
+    mentioned: dict[str, str] = {}  # Function node ID -> mentioning doc seed ID (best mixed rank)
+    if docs and "Section" in tables:
+        section_of: dict[str, str] = {}
+        for seed in docs:
+            label, key = split_node_id(seed.node.id)
+            if label == "Section":
+                section_of.setdefault(key, seed.node.id)
+            elif label == "Chunk":
+                with suppress(Exception):
+                    for (sid,) in engine.execute("MATCH (c:Chunk)-[:IN_SECTION]->(s:Section) WHERE c.id = $k "
+                                                 "RETURN s.id", {"k": key}).rows:
+                        section_of.setdefault(str(sid), seed.node.id)
+        with suppress(Exception):
+            rows = engine.execute("MATCH (s:Section)-[:MENTIONS_FUNCTION]->(f:Function) WHERE s.id IN $ids "
+                                  "RETURN s.id, f.id", {"ids": list(section_of)}).rows
+            ranks = {seed.node.id: i for i, seed in enumerate(docs)}
+            for sid, fid in rows:
+                doc = section_of[str(sid)]
+                fn = f"Function:{fid}"
+                if fn not in mentioned or ranks[doc] < ranks[mentioned[fn]]:
+                    mentioned[fn] = doc
+    by_id = {s.node.id: s for s in mixed}
+    pick = next((f for f in functions[:top_k] if f.node.id in mentioned), None)
+    order = [mixed[0]]
+    if pick is not None:
+        doc = mentioned[pick.node.id]
+        reasons[pick.node.id] = f"implementation: mentioned by {doc}"
+        order.append(by_id.get(pick.node.id, pick))
+        if doc != mixed[0].node.id:
+            reasons[doc] = f"documentation: mentions {pick.node.id}"
+            order.append(by_id[doc])
+    else:
+        pick = functions[0]
+        reasons[pick.node.id] = "implementation: best Function-only candidate"
+        order.append(by_id.get(pick.node.id, pick))
+    chosen = {s.node.id for s in order}
+    order += [s for s in mixed if s.node.id not in chosen]
+    trace.set("pairing", {"functions": [f.node.id for f in functions[:top_k]], "reasons": reasons,
+                          "mixed_rank_of_pick": next((i for i, s in enumerate(mixed) if s.node.id == pick.node.id), None)})
+    return order, reasons
 
 
 # ---------------------------------------------------------------------------

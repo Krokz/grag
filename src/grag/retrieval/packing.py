@@ -329,8 +329,10 @@ def mcp_retrieval_text(resp: SearchResponse | ContextResponse) -> str:
         # coordinates and hash without duplicating that text in the footer.
         payload["text_excerpts"] = [e.model_dump(exclude={"text"}) for e in resp.text_excerpts]
     if isinstance(resp, SearchResponse):
+        why = resp.selection or {}
         payload["seeds"] = [
-            {"id": s.node.id, "score": round(s.score, 6), "match": s.match}
+            {"id": s.node.id, "score": round(s.score, 6), "match": s.match,
+             **({"why": why[s.node.id]} if s.node.id in why else {})}
             for s in resp.seeds
         ]
         if resp.label_hits or resp.label_hits_omitted:
@@ -408,6 +410,7 @@ def pack_search_response(
     label_hits_omitted: int = 0,
     unknown_labels: list[str] | None = None,
     surface: Surface = "rest",
+    selection: dict[str, str] | None = None,
 ) -> SearchResponse:
     if evidence_policy == "all":
         subgraph = _qualify(subgraph)
@@ -436,6 +439,7 @@ def pack_search_response(
                 label_hits_omitted=omitted,
                 unknown_labels=list(unknowns),
                 unknown_labels_omitted=unknown_omitted,
+                selection=selection or None,
             ),
             surface,
         )
