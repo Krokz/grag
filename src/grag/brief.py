@@ -328,9 +328,24 @@ def prompt_brief(client: GraphClient, prompt: str, *, cwd: str | None = None,
     since it was shown gets a one-line warning instead of the whole record again, whether
     or not this prompt selects it. Returns the text and the delivery keys to remember.
     """
-    chosen, _ = select(client, prompt, cwd=cwd)
+    from grag.retrieval import trace as tracing
+
+    tracing.forget_last()
+    chosen, diagnostics = select(client, prompt, cwd=cwd)
+    trace_id = tracing.last_trace_id()  # the selection search, when tracing is on
+
+    def outcome(delivered: list[str]) -> None:
+        """Record what this prompt injected in full, and which choices were withheld because
+        the session already has them, against the selection search's trace."""
+        tracing.record_push_outcome(
+            delivered=delivered,
+            already_delivered=[n["id"] for n in chosen if n["id"] not in delivered and n["id"] in (seen or {})],
+            considered=[d["id"] for d in diagnostics], trace_id=trace_id)
+
     earlier = [i for i in list(seen or {})[-RECHECK_LIMIT:] if i not in {n["id"] for n in chosen}]
     if not chosen and not earlier:
+        if trace_id:
+            outcome([])
         return "", {}
     anchors = _anchors(client, [n["id"] for n in chosen] + earlier)
     hashed: dict[str, str | None] = {}  # one read per cited file across records in this prompt
@@ -378,6 +393,8 @@ def prompt_brief(client: GraphClient, prompt: str, *, cwd: str | None = None,
         shown[node["id"]] = _delivery_key(node["properties"].get("_revision") or "", changed[node["id"]])
     if records and not any(node["id"] in shown for node in records):
         parts.pop()  # no record fit: drop its header
+    if trace_id:
+        outcome([n["id"] for n in records if n["id"] in shown])
     return ("\n".join(parts) if parts else ""), shown
 
 

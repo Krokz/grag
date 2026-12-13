@@ -131,11 +131,21 @@ class Recorder:
                 pass  # diagnostics never fail a search
 
 
+def forget_last() -> None:
+    """Start a correlation window: no earlier search can be mistaken for the next one."""
+    _LAST.set(None)
+
+
+def last_trace_id() -> str | None:
+    """The trace ID of the last search finished in this context, if it was traced."""
+    return _LAST.get()
+
+
 def record_push_outcome(*, delivered: Iterable[str], already_delivered: Iterable[str] = (),
-                        considered: Iterable[str] = ()) -> None:
-    """Attach a push hook's decision to the search trace it was based on (the last one
-    finished in this context). No-op when tracing is off. Node IDs only."""
-    trace_id = _LAST.get()
+                        considered: Iterable[str] = (), trace_id: str | None = None) -> None:
+    """Attach a push hook's decision to the search trace it was based on (`trace_id`, or
+    the last one finished in this context). No-op when tracing is off. Node IDs only."""
+    trace_id = trace_id or _LAST.get()
     if trace_id is None:
         return
     outcome = {"delivered": list(delivered), "already_delivered": list(already_delivered),
