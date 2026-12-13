@@ -49,6 +49,7 @@ the opposite selector inherited from the environment, so `--db` overrides
 | Variable | Accepted values | Default | What it affects |
 |---|---|---|---|
 | `GRAG_TOKEN_BUDGET` | Integer 256–32768 | `2000` | Estimated budget for the complete retrieval payload, including graph and metadata; request-level `token_budget` wins. Not a model-token guarantee. |
+| `GRAG_TOKEN_ESTIMATOR` | `bytes` or `hex` | `bytes` | How budgets and `*_token_estimate` count text. `hex` also charges hex hashes and repository keys at about their tokenizer rate, so replies stay nearer a model-token budget but carry less evidence. See [What the budget counts](../guides/retrieval.md#what-the-budget-counts). |
 | `GRAG_SEARCH_LABEL_CAP` | Integer | `2` | Maximum fused search seeds contributed by one node label before other labels get a turn. Prevents large tables such as `Function` from crowding out `Decision`/`Concept`. Set `0` or a negative value to disable diversity capping and use pure fused rank order. |
 | `GRAG_AUTO_REFRESH_CODE` | `1`/`0` | `1` | Serving reads schedule source-content/Git verification for registered code scopes and refresh changed scopes on the job thread. Plain folders work too; idle servers do not poll. |
 | `GRAG_AUTO_REFRESH_INTERVAL_S` | Seconds | `30` | Minimum time between drift checks. |

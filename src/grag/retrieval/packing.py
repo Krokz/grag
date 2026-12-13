@@ -12,7 +12,7 @@ from typing import Literal, TypeVar
 
 from grag.core.errors import ConfigurationError, NotFoundError, SchemaError
 from grag.core.limits import MAX_TOKEN_BUDGET, charge, check_size
-from grag.core.serialize import estimate_tokens, pack_context
+from grag.core.serialize import current_token_estimator, estimate_tokens, pack_context
 from grag.core.types import (
     MIN_RETRIEVAL_BUDGET,
     PROVENANCE_SOURCE,
@@ -300,6 +300,9 @@ def mcp_retrieval_text(resp: SearchResponse | ContextResponse) -> str:
             "expansion_limited",
         )
     }
+    if resp.token_estimator != "bytes":  # noqa: S105 — counting method
+        # Opt-in estimator: say how the estimates above were counted.
+        payload["token_estimator"] = resp.token_estimator
     if isinstance(resp, ContextResponse):
         # Requested-ID reads use this to distinguish filtered/missing records
         # from included evidence, including history and paged text. Search
@@ -349,6 +352,7 @@ def mcp_retrieval_text(resp: SearchResponse | ContextResponse) -> str:
 
 def measure_response(resp: Response, surface: Surface = "rest") -> Response:
     # The estimate counts its own digits; converge before testing the budget.
+    resp.token_estimator = current_token_estimator()
     resp.response_token_estimate = 0
     while True:
         measured = estimate_tokens(mcp_retrieval_text(resp))

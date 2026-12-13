@@ -12,9 +12,13 @@ Bulky vector payloads (VECTOR_PROPS) are never rendered; `_source` becomes the
 from __future__ import annotations
 
 import datetime as _dt
+import functools
 import json
-from collections.abc import Callable
-from typing import Any
+import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Literal, ParamSpec, TypeVar
 
 from grag.core.limits import bounded_work, charge
 from grag.core.types import (
@@ -38,9 +42,56 @@ _HIDDEN_PROPS = {"_source_files"}
 _CITATION_PROPS = {PROVENANCE_SOURCE, "line_start", "line_end", "status", "_revision", *_SAFETY_PROPS}
 
 
-def estimate_tokens(text: str) -> int:
-    """Deterministic size estimate, not a model-specific tokenizer count."""
-    return (len(text.encode("utf-8")) + 3) // 4
+TokenEstimator = Literal["bytes", "hex"]
+_ESTIMATOR: ContextVar[TokenEstimator] = ContextVar("grag_token_estimator", default="bytes")
+# Lowercase hex runs (SHA-256 revisions, repository keys inside code IDs).
+# BPE tokenizers split these into roughly 3 tokens per 5 characters, more than
+# twice the bytes/4 rate, and they dominate code-search replies.
+_HEX_RUN = re.compile(r"[0-9a-f]{16,}")
+_HEX_TOKENS_PER_CHAR = 0.6
+
+
+def estimate_tokens(text: str, estimator: TokenEstimator | None = None) -> int:
+    """Deterministic size estimate, not a model-specific tokenizer count.
+
+    ``bytes`` (default): UTF-8 bytes / 4, rounded up. ``hex``: the same for
+    ordinary text, plus 0.6 per character of each lowercase hex run of 16+
+    characters. Neither is an upper bound for any particular model.
+    """
+    method = estimator or _ESTIMATOR.get()
+    size = len(text.encode("utf-8"))
+    if method == "bytes":
+        return (size + 3) // 4
+    hex_chars = sum(m.end() - m.start() for m in _HEX_RUN.finditer(text))
+    return (size - hex_chars + 3) // 4 + -(-hex_chars * 3 // 5)
+
+
+@contextmanager
+def token_estimator(name: TokenEstimator) -> Iterator[None]:
+    """Select the estimator used by packing and response measurement in this context."""
+    token = _ESTIMATOR.set(name)
+    try:
+        yield
+    finally:
+        _ESTIMATOR.reset(token)
+
+
+def current_token_estimator() -> TokenEstimator:
+    return _ESTIMATOR.get()
+
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def uses_config_estimator(fn: Callable[P, R]) -> Callable[P, R]:
+    """Run a retrieval entry point ``fn(engine, config, ...)`` under config.token_estimator."""
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        config = args[1] if len(args) > 1 else kwargs.get("config")
+        with token_estimator(getattr(config, "token_estimator", "bytes")):
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def with_freshness(text: str, freshness: FreshnessReport) -> str:
