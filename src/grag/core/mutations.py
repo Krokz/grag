@@ -220,6 +220,36 @@ def _receipt(engine: Engine, operation_id: str, digest: str) -> MutationSummary 
     )
 
 
+def request_digest(req: UpsertNodesRequest | UpsertEdgesRequest) -> str:
+    """Retry identity for a mutation request: everything the caller intends.
+
+    Requests without an observed guard hash exactly as before, so persisted
+    receipts keep replaying. An observed guard contributes only its presence.
+    """
+    try:
+        payload = req.model_dump(mode="json", exclude={"operation_id"})
+        if isinstance(req, UpsertNodesRequest):
+            for node, item in zip(req.nodes, payload["nodes"], strict=True):
+                if node.evidence is None:
+                    item.pop("evidence")  # preserve pre-M19 receipt digests
+                else:
+                    item["evidence"] = node.evidence.model_dump(mode="json", exclude_unset=True)
+                if item.pop("observed_revision", None) is not None:
+                    item["observed_guard"] = True
+        encoded = canonical_json(
+            {
+                "contract": "grag-upsert-v1",
+                "kind": type(req).__name__,
+                "request": payload,
+            }
+        )
+    except (ValueError, TypeError) as exc:
+        raise SchemaError(
+            f"Retryable mutation must contain finite JSON values: {exc}"
+        ) from exc
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def apply_mutation(
     engine: Engine, config: GragConfig, req: UpsertNodesRequest | UpsertEdgesRequest
 ) -> MutationSummary:
@@ -234,29 +264,22 @@ def apply_mutation(
                 )
         digest = None
         if req.operation_id:
-            try:
-                payload = req.model_dump(mode="json", exclude={"operation_id"})
-                if isinstance(req, UpsertNodesRequest):
-                    for node, item in zip(req.nodes, payload["nodes"], strict=True):
-                        if node.evidence is None:
-                            item.pop("evidence")  # preserve pre-M19 receipt digests
-                        else:
-                            item["evidence"] = node.evidence.model_dump(mode="json", exclude_unset=True)
-                encoded = canonical_json(
-                    {
-                        "contract": "grag-upsert-v1",
-                        "kind": type(req).__name__,
-                        "request": payload,
-                    }
-                )
-            except (ValueError, TypeError) as exc:
-                raise SchemaError(
-                    f"Retryable mutation must contain finite JSON values: {exc}"
-                ) from exc
-            digest = hashlib.sha256(encoded.encode()).hexdigest()
+            digest = request_digest(req)
             previous = _receipt(engine, req.operation_id, digest)
             if previous is not None:
                 return previous
+        if isinstance(req, UpsertNodesRequest) and any(
+            node.observed_revision is not None for node in req.nodes
+        ):
+            # Enforce the observed guard on this attempt only; identity above
+            # already excluded its value.
+            req = req.model_copy(update={"nodes": [
+                node.model_copy(update={
+                    "expected_revision": node.observed_revision,
+                    "observed_revision": None,
+                }) if node.observed_revision is not None else node
+                for node in req.nodes
+            ]})
 
         # Validate before creating even the optional receipt table. When joined
         # to an ingest, Python validation errors must poison that transaction.

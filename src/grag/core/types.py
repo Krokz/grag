@@ -63,6 +63,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 # --- reserved property conventions ---------------------------------------------
 
@@ -285,6 +286,22 @@ class UpsertNode(BaseModel):
     source: str | None = None  # provenance -> _source
     expected_revision: str | None = Field(default=None, pattern=r"^(absent|[0-9a-f]{64})$")
     evidence: EvidenceUpdate | None = None
+    # Lost-update guard that a client read immediately before a deliberate
+    # replacement (``remember --overwrite --track-history``). It is enforced
+    # exactly like expected_revision on the attempt that writes, but it is not
+    # caller intent: retry identity records only that a guard was observed, so
+    # an exact retry still replays its receipt after the first attempt advanced
+    # the revision. Explicit expected_revision stays part of retry identity.
+    # Internal: hidden from tool schemas to keep MCP discovery unchanged.
+    observed_revision: SkipJsonSchema[str | None] = Field(
+        default=None, pattern=r"^(absent|[0-9a-f]{64})$"
+    )
+
+    @model_validator(mode="after")
+    def _one_guard(self) -> UpsertNode:
+        if self.observed_revision is not None and self.expected_revision is not None:
+            raise ValueError("Use either expected_revision or observed_revision, not both")
+        return self
 
 
 class UpsertEdge(BaseModel):
