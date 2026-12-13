@@ -111,6 +111,10 @@ class GragConfig(BaseModel):
     # top_k before promoting other labels. Prevents one large table (e.g. code
     # Functions) from crowding out others. Set <= 0 to disable.
     search_label_cap: int = 2
+    # Experimental, off by default: shorten repository keys in MCP retrieval
+    # text to "<name>-<shortest unique hex prefix>" with a footer dictionary,
+    # and expand those aliases on MCP input. REST/Python stay canonical.
+    mcp_compact_ids: bool = False
     vector_codec: Literal["fp32", "int8", "binary", "polar"] = "fp32"
     embedder: EmbedderConfig | None = None
     # Mount the MCP streamable-http endpoint on the REST/UI server so one
@@ -192,6 +196,8 @@ class GragConfig(BaseModel):
             cfg.token_estimator = estimator  # type: ignore[assignment]
         if cap := os.environ.get("GRAG_SEARCH_LABEL_CAP"):
             cfg.search_label_cap = int(cap)
+        if compact := os.environ.get("GRAG_MCP_COMPACT_IDS"):
+            cfg.mcp_compact_ids = compact.strip().lower() in ("1", "true", "yes", "on")
         if token := os.environ.get("GRAG_API_TOKEN"):
             cfg.api_token = token
         if origins := os.environ.get("GRAG_CORS_ORIGINS"):

@@ -427,6 +427,9 @@ class RetrievalMetadata(BaseModel):
     # How the estimates were counted (GragConfig.token_estimator). Not serialized:
     # the MCP footer names a non-default estimator; REST callers chose it in config.
     token_estimator: Literal["bytes", "hex"] = Field(default="bytes", exclude=True)
+    # Experimental (GragConfig.mcp_compact_ids): full repository key -> alias
+    # applied to this response's MCP text. Never serialized; empty when off.
+    id_aliases: dict[str, str] = Field(default_factory=dict, exclude=True)
     # Measured on the serving transport: REST/Python bound the larger of compact
     # JSON and MCP text; MCP bounds only the text its caller receives.
     response_token_estimate: int = 0
