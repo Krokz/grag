@@ -131,6 +131,18 @@ def _anchor_notice(client: GraphClient) -> str | None:
             "checkout were not anchored. Restart it (grag stop, then grag start) to enable freshness checks for them.")
 
 
+def _refresh_brief(client: GraphClient) -> None:
+    """Shared post-commit refresh of this checkout's push brief (remember and retire).
+    The write is committed before this runs; a failure is reported, never undone."""
+    from grag.brief import brief_dir, refresh
+
+    target = brief_dir(Path.cwd())
+    error = refresh(client, target)
+    if error:
+        print(f"Note: the write is saved, but the brief at {target} was not refreshed ({error}). "
+              "The next prompt hook retries; 'grag brief sync' refreshes it now.", file=sys.stderr)
+
+
 def _remember(client: GraphClient, args: argparse.Namespace) -> None:
     """Save or correct one memory. Preset-style tables take the text as `body` plus optional
     title/status/scope; other tables use the `id,text` convention. Omitted fields keep their values."""
@@ -200,9 +212,7 @@ def _remember(client: GraphClient, args: argparse.Namespace) -> None:
     notice = _anchor_notice(client)
     if notice:
         print(notice, file=sys.stderr)
-    from grag.brief import resync
-
-    resync(client, Path.cwd())  # keep push-delivery briefs current after a write
+    _refresh_brief(client)
 
 
 def preset_lines(report: dict, target: str) -> list[str]:
@@ -271,6 +281,7 @@ def graph_command(args: argparse.Namespace, cfg: GragConfig) -> int:
                 evidence=EvidenceUpdate(state="retracted", superseded_by=None, reason=args.reason),
             )], operation_id=args.operation_id))
             _print_mutation(result, client, args, args.node_id)
+            _refresh_brief(client)
         elif args.cmd == "remember":
             _remember(client, args)
         else:

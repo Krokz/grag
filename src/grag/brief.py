@@ -32,7 +32,7 @@ from typing import Any
 
 from grag.client import GraphClient
 from grag.config import GragConfig
-from grag.core.errors import GragError
+from grag.core.errors import GragError, NotFoundError
 from grag.core.source_anchors import changed_sources
 from grag.core.types import ContextRequest, QueryRequest, SearchRequest, split_node_id
 from grag.memory_view import PROSE_COLUMNS, TITLE_COLUMNS, MemoryListRequest
@@ -281,7 +281,9 @@ def render_record(node: dict, encoded: Any, *, live: bool, checked_at: str) -> s
     if props.get("_revision"):
         head.append(f"revision `{props['_revision']}`")
     head.extend(f"{name}: {props[name]}" for name in ("status", "scope") if props.get(name))
-    lines = [f"## {_title(props) or node['id']}", " · ".join(head), ""]
+    # One heading line whatever the title holds, so the ID line stays second.
+    heading = " ".join((_title(props) or node["id"]).split())
+    lines = [f"## {heading}", " · ".join(head), ""]
     body = _first(props, PROSE_COLUMNS)
     if body:
         lines += [props[body].strip(), ""]
@@ -434,61 +436,349 @@ POINTER = ("Saved project memory: read .grag/brief/INDEX.md, then the matching r
            "before re-investigating a topic. Each file states when its freshness was checked.")
 
 
-def sync(client: GraphClient, out: Path) -> dict:
-    """Write the static index and one file per current memory record."""
-    items = _index_items(client)
-    checked = _now()  # get_context applies the current-evidence policy
-    records: list[tuple[str, dict]] = []
-    ids = [item["id"] for item in items]
-    for start in range(0, len(ids), 16):
-        reply = client.call("get_context", ContextRequest(node_ids=ids[start:start + 16], hops=0, token_budget=32_768))
+INVENTORY_PAGE = 100
+# A documented bound on one sync's inventory, per memory label. Past it the
+# index says so and nothing is pruned on that run (records stay in the graph).
+INVENTORY_LIMIT = 10_000
+MANIFEST = ".manifest.json"  # pages this directory's syncs wrote, with the content last written
+STALE = ".stale"  # a committed write the brief may not reflect yet; the next hook reconciles
+PRESERVED = "_preserved"  # edited generated pages moved aside instead of deleted
+_INDEX_NAME = "INDEX.md"
+
+
+def _inventory(client: GraphClient) -> tuple[list[dict], bool]:
+    """Every current memory record, paged, newest change first, and whether the listing is
+    known complete. A label's total moving between pages (a concurrent write) restarts
+    the listing, up to three times; a failed page raises so a partial read prunes nothing."""
+    items: dict[str, dict] = {}
+    complete = False
+    for _attempt in range(3):
+        items, complete, moved = {}, True, False
+        for label in MEMORY_LABELS:
+            offset, total = 0, None
+            while True:
+                try:
+                    page = client.call("list_memories", MemoryListRequest(
+                        label=label, view="recent", offset=offset, limit=INVENTORY_PAGE))
+                except GragError as exc:
+                    if offset == 0 and "Unknown node label" in str(exc):  # no such table in this graph
+                        break
+                    raise
+                if total is not None and page["total"] != total:
+                    moved = True
+                    break
+                total = page["total"]
+                items.update((i["id"], i) for i in page["items"] if not i.get("managed"))
+                if page.get("next_offset") is None:
+                    break
+                offset = page["next_offset"]
+                if offset >= INVENTORY_LIMIT:
+                    complete = False
+                    break
+            if moved:
+                break
+        if not moved:
+            break
+        complete = False
+    ordered = sorted(items.values(), key=lambda i: i.get("changed_at") or "", reverse=True)
+    return ordered, complete
+
+
+def _current_nodes(client: GraphClient, ids: list[str]) -> tuple[dict[str, dict], set[str]]:
+    """Nodes of the IDs that are current evidence, and the IDs whose fields still did not
+    fit one context reply. A batch that lost a node or a field is refetched one record at
+    a time, so a large body never reads as retired or as a shorter record."""
+    found: dict[str, dict] = {}
+    partial: set[str] = set()
+
+    def fetch(batch: list[str]) -> bool:
+        reply = client.call("get_context", ContextRequest(node_ids=batch, hops=0, token_budget=32_768))
         nodes = {n["id"]: n for n in reply["subgraph"]["nodes"]}
-        records.extend((node_id, nodes[node_id]) for node_id in ids[start:start + 16] if node_id in nodes)
-    anchors = _anchors(client, [node_id for node_id, _ in records])
-    out.mkdir(parents=True, exist_ok=True)
-    written = []
-    for node_id, node in records:
-        path = out / _file_name(node_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(render_record(node, anchors.get(node_id), live=False, checked_at=checked), encoding="utf-8")
-        written.append(str(path))
-    (out / "INDEX.md").write_text(render_index([i for i in items if i["id"] in dict(records)], link=True),
-                                  encoding="utf-8")
-    removed = _prune_pages(out, {Path(path) for path in written})
-    return {"index": str(out / "INDEX.md"), "records": len(written), "removed": removed,
-            "checked_at": checked, "pointer": POINTER}
+        found.update((node_id, nodes[node_id]) for node_id in batch if node_id in nodes)
+        return bool(reply.get("truncated") or reply.get("omitted_nodes") or reply.get("omitted_properties"))
+
+    for start in range(0, len(ids), 16):
+        batch = ids[start:start + 16]
+        if fetch(batch):
+            if len(batch) == 1:
+                partial.update(node_id for node_id in batch if node_id in found)
+                continue
+            for node_id in batch:
+                found.pop(node_id, None)
+        for node_id in [node_id for node_id in batch if node_id not in found]:
+            if fetch([node_id]) and node_id in found:
+                partial.add(node_id)
+    return found, partial
+
+
+def _not_current(client: GraphClient, ids: list[str]) -> set[str]:
+    """IDs confirmed absent from current evidence (retired, superseded, expired or deleted).
+    Checked one by one before a page is removed, whatever the inventory said."""
+    gone = set()
+    for node_id in ids:
+        try:
+            reply = client.call("get_context", ContextRequest(node_ids=[node_id], hops=0, token_budget=32_768))
+        except NotFoundError:
+            gone.add(node_id)  # deleted
+            continue
+        truncated = reply.get("truncated") or reply.get("omitted_nodes")
+        if not truncated and not any(n["id"] == node_id for n in reply["subgraph"]["nodes"]):
+            gone.add(node_id)
+    return gone
+
+
+def _matches_record(client: GraphClient, node_id: str, text: str) -> bool:
+    """A manifest-less page still reads exactly as its (now non-current) record renders,
+    freshness line aside: an earlier sync's unedited output, safe to remove."""
+    try:
+        reply = client.call("get_context", ContextRequest(node_ids=[node_id], hops=0, token_budget=32_768,
+                                                          evidence="all"))
+    except GragError:
+        return False
+    node = next((n for n in reply["subgraph"]["nodes"] if n["id"] == node_id), None)
+    if node is None or reply.get("omitted_properties"):
+        return False
+    rendered = render_record(node, None, live=False, checked_at="")
+    return _without_freshness(rendered) == _without_freshness(text)
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _load_manifest(out: Path) -> dict[str, dict]:
+    try:
+        data = json.loads((out / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    pages = data.get("pages") if isinstance(data, dict) and data.get("version") == 1 else None
+    return {k: v for k, v in pages.items() if isinstance(v, dict)} if isinstance(pages, dict) else {}
+
+
+def _save_manifest(out: Path, pages: dict[str, dict]) -> None:
+    _atomic_write(out / MANIFEST, json.dumps({"version": 1, "pages": pages}, indent=1, sort_keys=True) + "\n")
+
+
+_REVISION_TOKEN = re.compile(r" · revision `[0-9a-f]+`")
+
+
+def _without_freshness(text: str) -> str:
+    """Generated content minus what changes without an edit: the freshness line and the
+    revision token (a retire or supersede changes the revision, not the text)."""
+    return "\n".join(_REVISION_TOKEN.sub("", line) for line in text.splitlines() if not line.startswith("Freshness"))
 
 
 _PAGE = re.compile(r"^[A-Za-z0-9._-]+-([0-9a-f]{8})\.md$")
 
 
-def _managed_page(path: Path) -> bool:
-    """True only for a page sync wrote: its name's digest matches the record ID on its
-    second line, and that ID's label is the folder it sits in. User files never match."""
+def _legacy_page_id(path: Path) -> str | None:
+    """The record ID of a page an earlier, manifest-less sync wrote, else None.
+
+    Its name's digest must match a backticked record ID on one of its first lines (a
+    multi-line title pushed it below line two) and the ID's label must be its folder.
+    User files never match."""
     match = _PAGE.match(path.name)
-    if not match:
-        return False
-    try:
-        with path.open(encoding="utf-8") as handle:
-            handle.readline()
-            second = handle.readline()
-    except (OSError, UnicodeDecodeError):
-        return False
-    node_id = second.split("`", 2)[1] if second.startswith("`") and second.count("`") >= 2 else ""
-    return (bool(node_id) and hashlib.sha256(node_id.encode()).hexdigest()[:8] == match.group(1)
-            and node_id.split(":", 1)[0] == path.parent.name)
+    text = _read(path) if match else None
+    if not match or text is None:
+        return None
+    for line in text.splitlines()[1:6]:
+        if line.startswith("`") and line.count("`") >= 2:
+            node_id = line.split("`", 2)[1]
+            if (hashlib.sha256(node_id.encode()).hexdigest()[:8] == match.group(1)
+                    and node_id.split(":", 1)[0] == path.parent.name):
+                return node_id
+    return None
 
 
-def _prune_pages(out: Path, keep: set[Path]) -> int:
-    """Remove pages of records that left current evidence (retired, superseded, deleted),
-    so a stale page is never discoverable beside the index."""
-    removed = 0
-    for path in out.glob("*/*.md"):
-        if path not in keep and _managed_page(path):
+def _owned(entry: dict | None, text: str | None) -> bool:
+    """The file still holds content this directory's sync wrote (the last or, after an
+    interrupted sync, the previous version)."""
+    if entry is None or text is None:
+        return False
+    digest = _sha(text)
+    return digest == entry.get("sha256") or digest == entry.get("previous")
+
+
+def _preserve(out: Path, rel: str, text: str) -> str:
+    """Move an edited generated page aside; returns its new path relative to `out`."""
+    target = out / PRESERVED / rel
+    if target.exists():
+        target = target.with_name(f"{target.stem}-{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%S%f}.md")
+    _atomic_write(target, text)
+    return target.relative_to(out).as_posix()
+
+
+def render_full_index(items: list[dict], *, complete: bool, preserved: list[str]) -> str:
+    text = render_index(items, link=True)
+    if not complete:
+        text += (f"\nThis list may be incomplete (a label holds more than {INVENTORY_LIMIT} records or "
+                 "memory changed during the listing); use `grag search` for older records.\n")
+    if preserved:
+        text += ("\n## Preserved edits\n\nThese generated pages had local edits when their record changed or "
+                 "left current memory, so they were moved here instead of being overwritten or deleted. "
+                 "Copy anything you need into a record (`grag remember`), then delete the file.\n\n"
+                 + "".join(f"- [{rel}]({rel})\n" for rel in preserved))
+    return text
+
+
+@contextmanager
+def _sync_lock(out: Path, wait: float = 30.0, stale_after: float = 120.0) -> Iterator[None]:
+    """One sync per directory at a time; a lock left by a killed process expires."""
+    lock = out / ".sync.lock"
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
             with suppress(OSError):
-                path.unlink()
-                removed += 1
-    return removed
+                if time.time() - lock.stat().st_mtime > stale_after:
+                    lock.unlink()
+                    continue
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"another brief sync holds {lock}") from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def sync(client: GraphClient, out: Path) -> dict:
+    """Write INDEX.md and one file per current memory record, and remove pages of records
+    that left current evidence.
+
+    Ownership comes from .manifest.json (each page with the content last written), never
+    from a page's heading. A generated page with local edits is moved to _preserved/ and
+    listed in the index instead of being overwritten or deleted. Pages are removed only
+    after their record is confirmed non-current, so a partial or shifting listing never
+    deletes a current page. Pages are written atomically; a pending manifest written first
+    lets an interrupted sync be recognised and finished by the next one."""
+    out.mkdir(parents=True, exist_ok=True)
+    with _sync_lock(out):
+        return _sync_locked(client, out)
+
+
+def _sync_locked(client: GraphClient, out: Path) -> dict:
+    manifest = _load_manifest(out)
+    items, complete = _inventory(client)
+    checked = _now()  # get_context applies the current-evidence policy
+    nodes, partial = _current_nodes(client, [item["id"] for item in items])
+    anchors = _anchors(client, list(nodes))
+    rendered = {}
+    for node_id, node in nodes.items():
+        text = render_record(node, anchors.get(node_id), live=False, checked_at=checked)
+        if node_id in partial:
+            text += f"Some fields exceed the brief's size budget and are omitted; read `grag inspect {node_id}`.\n"
+        rendered[_file_name(node_id)] = (node_id, text)
+    preserved_now: list[str] = []
+    # Phase 1: record what this sync is about to write, keeping the prior hash, so an
+    # interruption leaves every file recognisable.
+    pending = dict(manifest)
+    for rel, (node_id, text) in rendered.items():
+        prior = manifest.get(rel, {}).get("sha256")
+        pending[rel] = {"id": node_id, "sha256": _sha(text), "title": text.split("\n", 1)[0].removeprefix("## "),
+                        **({"previous": prior} if prior else {})}
+    _save_manifest(out, pending)
+    # Phase 2: pages, preserving local edits first.
+    for rel, (node_id, text) in rendered.items():
+        path = out / rel
+        existing = _read(path)
+        if existing is not None and existing != text and not _owned(manifest.get(rel), existing):
+            legacy = rel not in manifest and _legacy_page_id(path) == node_id
+            if not (legacy and _without_freshness(existing) == _without_freshness(text)):
+                preserved_now.append(_preserve(out, rel, existing))
+        _atomic_write(path, text)
+    # Phase 3: pages of records that left current memory.
+    candidates: dict[str, str | None] = {rel: entry.get("id") for rel, entry in manifest.items() if rel not in rendered}
+    for page in out.glob("*/*.md"):
+        rel = page.relative_to(out).as_posix()
+        if rel not in rendered and rel not in candidates and not rel.startswith(PRESERVED + "/"):
+            legacy_id = _legacy_page_id(page)
+            if legacy_id:
+                candidates[rel] = legacy_id
+    gone = _not_current(client, sorted({i for i in candidates.values() if i})) if candidates else set()
+    final = {rel: pending[rel] for rel in rendered}
+    removed = 0
+    for rel, candidate in candidates.items():
+        path = out / rel
+        existing = _read(path)
+        if existing is None:
+            continue
+        if candidate not in gone:
+            if rel in manifest:
+                final[rel] = manifest[rel]  # still current (listing missed it): keep the page
+            continue
+        if not _owned(manifest.get(rel), existing) and not (
+                rel not in manifest and candidate and _matches_record(client, candidate, existing)):
+            preserved_now.append(_preserve(out, rel, existing))
+        with suppress(OSError):
+            path.unlink()
+            removed += 1
+    listed = [item for item in items if _file_name(item["id"]) in final]
+    shown = {_file_name(item["id"]) for item in listed}
+    listed += [{"id": entry["id"], "title": entry.get("title", "")} for rel, entry in sorted(final.items())
+               if rel not in shown and entry.get("id")]  # current, but missed by this listing
+    preserved = sorted(p.relative_to(out).as_posix() for p in (out / PRESERVED).rglob("*.md")) \
+        if (out / PRESERVED).is_dir() else []
+    _atomic_write(out / _INDEX_NAME, render_full_index(listed, complete=complete, preserved=preserved))
+    _save_manifest(out, final)
+    return {"index": str(out / _INDEX_NAME), "records": len(rendered), "removed": removed,
+            "preserved": preserved_now, "complete": complete, "checked_at": checked, "pointer": POINTER}
+
+
+def mark_stale(target: Path) -> str:
+    """Record that a committed write may not be reflected in `target` yet. Returns a token;
+    only a sync that started after the latest mark clears it."""
+    token = f"{time.time_ns()}-{os.getpid()}"
+    _atomic_write(target / STALE, token + "\n")
+    return token
+
+
+def refresh(client: GraphClient, target: Path | None) -> str | None:
+    """The shared post-commit refresh: mark the brief stale, re-sync, clear the mark.
+
+    Returns None on success (or when there is no brief), else a message. A failure never
+    means the write rolled back: the write is committed, the stale mark stays, and the
+    next prompt hook (or ``grag brief sync``) reconciles the files."""
+    if target is None:
+        return None
+    try:
+        token = mark_stale(target)
+        sync(client, target)
+        if (_read(target / STALE) or "").strip() == token:
+            (target / STALE).unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - reported to the caller; the write stands
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def reconcile(client: GraphClient, target: Path | None) -> str | None:
+    """Re-sync `target` if a write marked it stale and no refresh finished since."""
+    if target is None or not (target / STALE).exists():
+        return None
+    token = (_read(target / STALE) or "").strip()
+    try:
+        sync(client, target)
+        if (_read(target / STALE) or "").strip() == token:
+            (target / STALE).unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001 - hooks fail open
+        return f"{type(exc).__name__}: {exc}"
+    return None
 
 
 def _session_state(session_id: str) -> Path:
@@ -517,12 +807,10 @@ def brief_dir(start: Any) -> Path | None:
     return None
 
 
-def resync(client: GraphClient, start: Any) -> None:
-    """Re-render the checkout's brief files, if it has any. Best effort."""
-    target = brief_dir(start)
-    if target is not None:
-        with suppress(Exception):
-            sync(client, target)
+def resync(client: GraphClient, start: Any) -> str | None:
+    """Re-render the checkout's brief files, if it has any. Returns an error message
+    instead of raising; see refresh()."""
+    return refresh(client, brief_dir(start))
 
 
 def _startable(config: GragConfig) -> bool:
@@ -578,12 +866,16 @@ def claude_event(client: GraphClient, event: dict) -> str:
     """The Claude Code hook output for one event, given an open client. Raises on errors;
     callers fail open. The owner's /api/brief/hook/claude endpoint runs this in-process."""
     name = event.get("hook_event_name")
+    target = brief_dir(event.get("cwd"))
+    if client.service is not None and hasattr(client.service, "note_brief_target"):
+        client.service.note_brief_target(target)  # the owner refreshes it after later writes
     if name == "SessionStart":
         # A new, cleared or compacted context no longer holds earlier injections.
         _session_state(str(event.get("session_id", ""))).unlink(missing_ok=True)
-        resync(client, event.get("cwd"))
+        refresh(client, target)
         text = session_brief(client)
     elif name == "UserPromptSubmit":
+        reconcile(client, target)  # a write whose refresh failed or is still pending
         state = _session_state(str(event.get("session_id", "")))
         try:
             seen = json.loads(state.read_text())

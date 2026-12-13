@@ -14,7 +14,7 @@ This sets up:
 | Piece | Where | What it does |
 |---|---|---|
 | Hooks | `.claude/settings.json` (Claude Code) and `.cursor/hooks.json` (Cursor) | At session start they inject the list of saved notes, or a one-line reminder to save while there are none. For each prompt they inject the matching note, with a freshness line computed at that moment. |
-| Rendered briefs | `.grag/brief/INDEX.md` plus one file per record | Refreshed at session start and after every `grag remember`. Local and gitignored. |
+| Rendered briefs | `.grag/brief/INDEX.md` plus one file per current record | Refreshed at session start, after every `grag remember` or `grag retire`, and by a running server after memory writes from any client. Local and gitignored. |
 | Pointer | a grag block in `CLAUDE.md`, and `.cursor/rules/grag-memory.mdc` | Tells the agent where the briefs are and how to save memory, including a capture step: save a stated decision or a reusable finding before the final answer. |
 
 `init` also adopts the [memory preset](../reference/schema.md#optional-memory-preset)
@@ -49,6 +49,19 @@ them has its own grag section.
 - **Cursor:** Cursor can't add context to a submitted prompt, so the note arrives
   after the agent's first tool call for that prompt. A prompt answered without any
   tool gets no note.
+- **Rendered briefs:** `INDEX.md` lists every current record (the session-start list
+  shows only the 30 most recent). A retired, superseded or deleted record's file is
+  removed by the refresh after the write. If that refresh fails, the write still stands:
+  the command says so, `.grag/brief/.stale` stays, and the next prompt hook (or
+  `grag brief sync`) finishes it. A running server refreshes the briefs it knows (from
+  hook events, the writing checkout, or a database kept in the checkout's `.grag`
+  folder) in the background; an MCP write from a checkout it has not seen is picked up
+  at that checkout's next session start. Which files grag wrote, and their content, is
+  recorded in `.grag/brief/.manifest.json`; grag only overwrites or removes those. If
+  you edited a generated file and its record then changes or leaves current memory,
+  your version is moved to `.grag/brief/_preserved/` and listed in `INDEX.md` instead
+  of being lost. Above 10,000 records of one type the index says it may be incomplete
+  and nothing is removed on that run.
 - **Freshness:** only files the note cites are checked. A change elsewhere can
   still make a note stale without a warning. When a cited file changes after a note
   was shown in a session, the next prompt carries a one-line warning naming the note
