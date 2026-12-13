@@ -48,6 +48,24 @@ These commands use the same database resolution and owner routing as ingestion:
 See the [everyday memory walkthrough](../guides/memory.md#cli-shortcuts) for guarded
 corrections, retry semantics and the difference between retraction and deletion.
 
+### Retries across an upgrade
+
+A receipt written by this version starts with flags naming the encodings it
+keeps distinct (`g:` for observed guards) and replays only for the identical
+request. A receipt from an earlier version replays for the same
+command after an upgrade only when the stored receipt and history prove both
+encodings wrote the same values; otherwise the retry is refused with
+`operation_id_conflict`, nothing is written, and the stored receipt is never
+changed. To reconcile a refusal, check whether the earlier write landed with
+`grag inspect Label:key --history`, then use a new `--operation-id` for any
+further change.
+
+| Earlier receipt (unprefixed) | Retried by this version | Result |
+| --- | --- | --- |
+| Any request this version encodes identically (main, PR 20, PR 19 with explicit `--source`) | same command | replays |
+| PR 20 `remember --overwrite --track-history` (observed revision sent as `expected_revision`) | same command | replays when history holds the entry before the receipt's revision, or the receipt says the write created the record; refused if that entry is missing |
+| Explicit `--expected-revision` with a different value, or any changed text, key, label, reason, source or mode | — | refused |
+
 
 ## Select a database
 

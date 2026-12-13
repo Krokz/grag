@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -200,7 +201,88 @@ def _prepare(
     return nodes, edges, targets, warnings
 
 
-def _receipt(engine: Engine, operation_id: str, digest: str) -> MutationSummary | None:
+# A receipt's digest is prefixed with the request encodings its writer kept
+# distinct: "g" for observed guards (and "c" for create-only provenance, in
+# versions that have it). A digest without a flag was written by an earlier
+# grag; only those receipts are checked against that flag's legacy encoding.
+RECEIPT_FLAGS = "g"
+
+
+def split_receipt_digest(stored: str) -> tuple[str, str]:
+    """Return (flags, digest) for a stored receipt digest."""
+    flags, _, digest = stored.rpartition(":")
+    return flags, digest
+RECONCILE_HINT = (
+    "Retry an ambiguous result with exactly the original request and operation_id. "
+    "If the original cannot be reproduced (for example, another grag version sent it), "
+    "check whether that write landed with 'grag inspect <id> --history' "
+    "(get_context with history=true), then use a new operation_id for any further change."
+)
+
+
+def _operation_conflict(operation_id: str, detail: str | None = None) -> ConflictError:
+    message = f"operation_id {operation_id!r} was already used with a different request"
+    return ConflictError(
+        f"{message}; {detail}" if detail else message,
+        code="operation_id_conflict",
+        hint=RECONCILE_HINT,
+    )
+
+
+def _history_before(engine: Engine, identity: str, revision: str) -> list[dict[str, Any]]:
+    """History metadata recorded immediately before each entry whose result is `revision`."""
+    from grag.core.evidence import HISTORY_TABLE
+
+    if HISTORY_TABLE not in _table_index(engine):
+        return []
+    rows = engine.execute(
+        f"MATCH (h:{HISTORY_TABLE}) WHERE h.node_id = $node RETURN h.sequence, h.metadata",
+        {"node": identity},
+    ).rows
+    by_seq = {int(seq): json.loads(meta) for seq, meta in rows}
+    return [by_seq[seq - 1] for seq in sorted(by_seq)
+            if seq >= 1 and seq - 1 in by_seq and by_seq[seq].get("revision") == revision]
+
+
+def _legacy_equivalent(
+    engine: Engine, req: UpsertNodesRequest | UpsertEdgesRequest, stored: str, summary: MutationSummary,
+    flags: str = "",
+) -> str | None:
+    """Name the earlier encoding of this same write, when durable evidence proves it.
+
+    Only receipts of single-node requests whose writer did not flag observed
+    guards ("g") qualify, and a candidate needs an exact digest match, never
+    the operation ID alone. A flagged receipt keeps explicit and observed
+    guards apart, so it is never matched here. PR 20 clients sent the
+    revision they observed for a tracked overwrite as expected_revision. The
+    value is recovered from the history entry that produced the receipt's
+    revision (or "absent" when the receipt says the write created the node);
+    nothing is guessed from current state, and the receipt is not rewritten.
+    """
+    if not isinstance(req, UpsertNodesRequest) or len(req.nodes) != 1 or len(summary.revisions) != 1:
+        return None
+    node = req.nodes[0]
+    if node.observed_revision is None or "g" in flags:
+        return None
+    ((identity, revision),) = summary.revisions.items()
+    candidates = list(dict.fromkeys(
+        entry["revision"] for entry in _history_before(engine, identity, revision) if entry.get("revision")))
+    if summary.history.get(identity) == "created":
+        candidates.append("absent")
+    for prior in candidates:
+        legacy = req.model_copy(update={"nodes": [node.model_copy(
+            update={"expected_revision": prior, "observed_revision": None})]})
+        if request_digest(legacy) == stored:
+            return "observed revision sent as expected_revision"
+    return None
+
+
+def _receipt(
+    engine: Engine,
+    operation_id: str,
+    digest: str,
+    req: UpsertNodesRequest | UpsertEdgesRequest | None = None,
+) -> MutationSummary | None:
     if OPERATIONS_TABLE not in _table_index(engine):
         return None
     rows = engine.execute(
@@ -209,15 +291,18 @@ def _receipt(engine: Engine, operation_id: str, digest: str) -> MutationSummary 
     ).rows
     if not rows:
         return None
-    if rows[0][0] != digest:
-        raise ConflictError(
-            f"operation_id {operation_id!r} was already used with a different request",
-            code="operation_id_conflict",
-            hint="Retry an ambiguous result with exactly the original request and operation_id. Use a new ID for a different intended write.",
-        )
-    return MutationSummary.model_validate_json(rows[0][1]).model_copy(
-        update={"replayed": True}
-    )
+    flags, stored = split_receipt_digest(rows[0][0])
+    summary = MutationSummary.model_validate_json(rows[0][1])
+    if stored == digest:
+        return summary.model_copy(update={"replayed": True})
+    legacy = _legacy_equivalent(engine, req, stored, summary, flags) if req is not None else None
+    if legacy is None:
+        raise _operation_conflict(operation_id)
+    return summary.model_copy(update={
+        "replayed": True,
+        "warnings": [*summary.warnings,
+                     f"Replayed a receipt written by an earlier grag ({legacy}); the stored receipt is unchanged."],
+    })
 
 
 def request_digest(req: UpsertNodesRequest | UpsertEdgesRequest) -> str:
@@ -265,7 +350,7 @@ def apply_mutation(
         digest = None
         if req.operation_id:
             digest = request_digest(req)
-            previous = _receipt(engine, req.operation_id, digest)
+            previous = _receipt(engine, req.operation_id, digest, req)
             if previous is not None:
                 return previous
         if isinstance(req, UpsertNodesRequest) and any(
@@ -376,7 +461,7 @@ def apply_mutation(
                     f"CREATE (o:{OPERATIONS_TABLE} {{id: $id, digest: $digest, result: $result}})",
                     {
                         "id": req.operation_id,
-                        "digest": digest,
+                        "digest": f"{RECEIPT_FLAGS}:{digest}",
                         "result": summary.model_dump_json(),
                     },
                 )
