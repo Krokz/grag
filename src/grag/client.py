@@ -178,6 +178,8 @@ class GraphClient:
             for node, item in zip(req.nodes, payload["nodes"], strict=True):
                 if node.evidence is not None:
                     item["evidence"] = node.evidence.model_dump(mode="json", exclude_unset=True)
+                if item.get("create_source") is None or self.capabilities.get("create_source", 0) < 1:
+                    item.pop("create_source", None)  # older owners forbid it; provenance is best effort
         result = self._request(
             method,
             path,

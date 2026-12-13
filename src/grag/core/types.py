@@ -71,6 +71,7 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 # --- reserved property conventions ---------------------------------------------
 
@@ -293,6 +294,11 @@ class UpsertNode(BaseModel):
     source: str | None = None  # provenance -> _source
     expected_revision: str | None = Field(default=None, pattern=r"^(absent|[0-9a-f]{64})$")
     evidence: EvidenceUpdate | None = None
+    # Provenance to record only if this write creates the node (grag remember's
+    # "grag remember" default). Deciding create-vs-update on the server keeps
+    # the request, and so its retry identity, the same on every attempt; an
+    # update keeps the stored _source. Internal: hidden from tool schemas.
+    create_source: SkipJsonSchema[str | None] = None
 
 
 class UpsertEdge(BaseModel):

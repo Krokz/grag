@@ -220,6 +220,26 @@ def _receipt(engine: Engine, operation_id: str, digest: str) -> MutationSummary 
     )
 
 
+def _resolve_create_source(engine: Engine, nodes: list[UpsertNode]) -> list[UpsertNode]:
+    """Apply create-only provenance now that this attempt holds the write lock."""
+    pks = _node_pks(engine)
+    resolved = []
+    for node in nodes:
+        if node.create_source is None:
+            resolved.append(node)
+            continue
+        source = node.source
+        pk = pks.get(node.label)
+        exists = bool(pk) and bool(engine.execute(
+            f"MATCH (n:{validate_identifier(node.label)}) WHERE n.{pk} = $key RETURN count(n)",
+            {"key": node.key},
+        ).rows[0][0])
+        if source is None and not exists:
+            source = node.create_source
+        resolved.append(node.model_copy(update={"source": source, "create_source": None}))
+    return resolved
+
+
 def apply_mutation(
     engine: Engine, config: GragConfig, req: UpsertNodesRequest | UpsertEdgesRequest
 ) -> MutationSummary:
@@ -242,6 +262,8 @@ def apply_mutation(
                             item.pop("evidence")  # preserve pre-M19 receipt digests
                         else:
                             item["evidence"] = node.evidence.model_dump(mode="json", exclude_unset=True)
+                        if item.get("create_source") is None:
+                            item.pop("create_source", None)  # preserve existing receipt digests
                 encoded = canonical_json(
                     {
                         "contract": "grag-upsert-v1",
@@ -257,6 +279,8 @@ def apply_mutation(
             previous = _receipt(engine, req.operation_id, digest)
             if previous is not None:
                 return previous
+        if isinstance(req, UpsertNodesRequest) and any(node.create_source is not None for node in req.nodes):
+            req = req.model_copy(update={"nodes": _resolve_create_source(engine, req.nodes)})
 
         # Validate before creating even the optional receipt table. When joined
         # to an ingest, Python validation errors must poison that transaction.
