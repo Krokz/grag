@@ -187,13 +187,16 @@ def graph_command(args: argparse.Namespace, cfg: GragConfig) -> int:
             if expected is None and (args.create_only or (track and not args.overwrite)):
                 expected = "absent"
             client.call("define_schema", DefineSchemaRequest(node_tables=[spec]))
+            observed = None
             if expected is None and track and args.overwrite:
                 # Overwrite with history: guard against the revision read just now,
-                # so a concurrent edit still conflicts instead of being lost.
-                expected = _current_revision(client, args.label, key)
+                # so a concurrent edit still conflicts instead of being lost. The
+                # read is an attempt-local check, not caller intent, so an exact
+                # retry of this command still replays its receipt.
+                observed = _current_revision(client, args.label, key)
             request = UpsertNodesRequest(nodes=[UpsertNode(
                 label=args.label, key=key, properties={"text": args.text}, source=args.source,
-                expected_revision=expected,
+                expected_revision=expected, observed_revision=observed,
                 evidence=EvidenceUpdate(reason=args.reason) if track else None,
             )], operation_id=args.operation_id)
             result = client.call(
