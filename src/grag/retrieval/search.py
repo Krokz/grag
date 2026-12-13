@@ -231,9 +231,11 @@ def search_knowledge(
         trace.set("label_cap", config.search_label_cap)
         trace.ids("excluded", excluded)
         trace.set("expansion", {"nodes": len(expanded.nodes), "edges": [[e.source, e.type, e.target] for e in expanded.edges][:256],
-                                "limited": expansion_limited})
-        trace.ids("prepack", [n.id for n in subgraph.nodes])
-        trace.ids("packed", [n.id for n in response.subgraph.nodes])
+                                "edges_total": len(expanded.edges), "limited": expansion_limited})
+        seed_ids = [s.node.id for s in seeds]
+        trace.ids("prepack", [n.id for n in subgraph.nodes], first=seed_ids)
+        trace.ids("packed", [n.id for n in response.subgraph.nodes], first=[i for i in seed_ids if i in
+                                                                             {n.id for n in response.subgraph.nodes}])
         trace.set("truncated", response.truncated)
         trace.set("response_token_estimate", response.response_token_estimate)
     trace.finish()
