@@ -128,9 +128,19 @@ def _overlap(query_terms: set[str], terms: set[str]) -> int:
     """Query terms matched exactly or by a shared prefix of at least four characters
     (repo/repositories, retire/retired): identifiers abbreviate prose words."""
     count = 0
+    prefixes: set[str] | None = None
     for q in query_terms:
-        if q in terms or (len(q) >= 4 and any(len(t) >= 4 and (q.startswith(t) or t.startswith(q)) for t in terms)):
+        if q in terms:
             count += 1
+        elif len(q) >= 4:
+            # A term that is a prefix of q, or q a prefix of a term.
+            if any(q[:k] in terms for k in range(4, len(q))):
+                count += 1
+                continue
+            if prefixes is None:
+                prefixes = {t[:k] for t in terms if len(t) > 4 for k in range(4, len(t))}
+            if q in prefixes:
+                count += 1
     return count
 
 
