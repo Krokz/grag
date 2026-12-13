@@ -356,3 +356,66 @@ def test_namespace_child_imports_and_regular_module_boundaries():
     assert resolve_sources(sources)[2] == {("run", "helper"), ("local", "helper")}
     sources["pkg.py"] = "def unrelated(): return 0\n"
     assert resolve_sources(sources)[2] == set()
+
+
+PROPERTY_FIXTURE = """def helper(): return 0
+class Base:
+ def base_check(self): return 1
+class Response(Base):
+ def raise_for_status(self): return 1
+ def plain(self): return self.raise_for_status()
+ @property
+ def ok(self):
+  self.raise_for_status()
+  return helper() + self.base_check()
+ def uses_ok(self): return self.ok()
+ @staticmethod
+ def static(self): return self.raise_for_status()
+ @classmethod
+ def build(cls): return cls.raise_for_status()
+class Settable:
+ def check(self): return 1
+ @property
+ def value(self): return self.check()
+ @value.setter
+ def value(self, new): self.check()
+class Stacked:
+ def check(self): return 1
+ @property
+ @functools.cache
+ def cached(self): return self.check()
+class Other:
+ def raise_for_status(self): return 2
+ @property
+ def ok(self): return self.raise_for_status()
+"""
+
+
+def test_builtin_property_getter_calls_bind_like_methods():
+    """Requests' Response.ok -> raise_for_status was the one missed direct caller."""
+    _, _, calls = resolve_sources({"models.py": PROPERTY_FIXTURE})
+    assert calls == {
+        ("Response.plain", "Response.raise_for_status"),
+        ("Response.ok", "Response.raise_for_status"),
+        ("Response.ok", "helper"),
+        ("Response.build", "Response.raise_for_status"),
+        ("Other.ok", "Other.raise_for_status"),  # duplicate names stay per class
+    }
+    # Unchanged limits: no inherited dispatch, calling a property is not a call
+    # to its getter, static methods have no receiver, getters with a setter share
+    # one identity (unattributed), and stacked decorators stay opaque.
+
+
+@pytest.mark.parametrize("shadow", [
+    "from helpers import property\n",
+    "import helpers as property\n",
+    "property = staticmethod\n",
+    "def property(fn): return fn\n",
+    "from helpers import *\n",
+])
+def test_shadowed_property_names_are_not_trusted(shadow):
+    _, _, calls = resolve_sources({"models.py": shadow + PROPERTY_FIXTURE})
+    # The getter body's own receiver is no longer trusted; ordinary methods are unaffected.
+    assert not {("Response.ok", "Response.raise_for_status"), ("Other.ok", "Other.raise_for_status")} & calls
+    if "*" not in shadow:
+        assert ("Response.plain", "Response.raise_for_status") in calls
