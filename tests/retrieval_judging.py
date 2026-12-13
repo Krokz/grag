@@ -38,6 +38,7 @@ from grag.core.types import (
 )
 from grag.retrieval import search
 from grag.retrieval.packing import mcp_retrieval_text
+from grag.retrieval.trace import diagnose, retrieval_trace
 from grag.retrieval.vectors import (
     embed_pending_nodes,
     get_embedder,
@@ -295,6 +296,7 @@ def evaluate(corpus: Path, directory: Path, *, budgets=(2000, 4000), hops=(0, 1)
                             patch.object(search, "_diversify", wraps=search._diversify) as diversity,
                             patch.object(search, "pack_search_response", wraps=search.pack_search_response) as packing,
                             patch.object(search, "_fts_seeds", return_value=[]) if vector_only else nullcontext(),
+                            retrieval_trace() as traces,
                         ):
                             response = service.search_knowledge(SearchRequest(query=case["query"], top_k=8, hops=hop, token_budget=budget), surface=surface)
                         if embeddings:
@@ -303,6 +305,12 @@ def evaluate(corpus: Path, directory: Path, *, budgets=(2000, 4000), hops=(0, 1)
                         # With embeddings this is the fused, not lexical, rank.
                         ranked = diversity.call_args.args[0]
                         selected = search._diversify(ranked, 8, service.config.search_label_cap)
+                        seen_nodes = {s.node.id: s.node for s in [*candidates, *ranked]}
+                        seen_nodes.update({n.id: n for n in packing.call_args.args[0].nodes})
+                        trace = traces[0] if traces else None
+
+                        def judged(gold, nodes=seen_nodes):
+                            return lambda node_id: node_id in nodes and any(matches(nodes[node_id], t, corpus) for t in gold)
                         row = {"case": case["id"], "topic": case["topic"], "query": case["query"], "scope": scope,
                                "category": case["category"], "batch": case["batch"],
                                "budget": budget, "hops": hop, "answerable": bool(targets),
@@ -315,6 +323,10 @@ def evaluate(corpus: Path, directory: Path, *, budgets=(2000, 4000), hops=(0, 1)
                                "lexical_pool_sha256": hashlib.sha256(json.dumps(sorted(s.node.id for s in candidates)).encode()).hexdigest(),
                                "candidates": len(candidates), "truncated": response.truncated,
                                "response_token_estimate": response.response_token_estimate,
+                               # First stage that lost every target (diagnostic; not gated).
+                               "diagnosis": diagnose(trace, judged(targets)) if targets else None,
+                               "code_diagnosis": diagnose(trace, judged(fixed_code_gold[case["topic"]])) if targets else None,
+                               "latency_ms": trace["latency_ms"] if trace else None,
                                "response": mcp_retrieval_text(response)}
                         report["results"].append(row)
             service.close()
