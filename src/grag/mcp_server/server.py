@@ -23,7 +23,8 @@ import inspect
 import ipaddress
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Annotated, Any, Literal, TypeVar
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -34,7 +35,12 @@ from pydantic import Field, ValidationError
 from starlette.responses import JSONResponse
 
 from grag.config import GragConfig
-from grag.core.errors import ConfigurationError, GragError, validation_error_body
+from grag.core.errors import (
+    ConfigurationError,
+    GragError,
+    NotFoundError,
+    validation_error_body,
+)
 from grag.core.limits import (
     MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES,
@@ -335,23 +341,54 @@ def define_schema(
     return schema_text(doc)
 
 
-def _canonical_edges(service: GragService, edges: Sequence[UpsertEdge | dict]) -> list[UpsertEdge]:
-    """Validate edges; with compact IDs on, expand an alias only in the repository
-    slot of an endpoint whose label is a code label (each endpoint on its own), so
-    stored edges and retry digests stay canonical and other keys stay literal."""
-    parsed = [UpsertEdge.model_validate(e) for e in edges]
-    if not parsed or not service.config.mcp_compact_ids:
-        return parsed
-    from grag.core.compact_ids import resolve_key
+def _shortened_ids(service: GragService, ids: Iterable[str]) -> list[str]:
+    """With compact IDs on: the IDs that have a display alias's shape (for messages only)."""
+    if not service.config.mcp_compact_ids:
+        return []
+    from grag.core.compact_ids import looks_shortened
 
-    keys = service.compact_repo_keys()
-    return [
-        e.model_copy(update={
-            "from_key": resolve_key(e.from_label, e.from_key, keys),
-            "to_key": resolve_key(e.to_label, e.to_key, keys),
-        })
-        for e in parsed
-    ]
+    return [i for i in ids if looks_shortened(i)]
+
+
+@contextmanager
+def _display_only_hint(service: GragService, ids: Iterable[str]) -> Iterator[None]:
+    """A refused write whose IDs look like display aliases says how to send canonical IDs.
+    Nothing is expanded: input IDs are always literal."""
+    try:
+        yield
+    except NotFoundError as exc:
+        if _shortened_ids(service, ids):
+            from grag.core.compact_ids import DISPLAY_ONLY_HINT
+
+            exc.hint = DISPLAY_ONLY_HINT
+        raise
+
+
+def _edge_ids(edges: Sequence[UpsertEdge]) -> list[str]:
+    return [i for e in edges for i in (f"{e.from_label}:{e.from_key}", f"{e.to_label}:{e.to_key}")]
+
+
+def _refuse_missing_shortened(service: GragService, node_ids: Sequence[str]) -> None:
+    """get_context skips unknown IDs silently. A missing ID shaped like a display alias is
+    refused instead, before anything is read, so a copied alias is never mistaken for a
+    lookup that found nothing."""
+    from grag.core.compact_ids import DISPLAY_ONLY_HINT
+
+    shortened = _shortened_ids(service, node_ids)
+    by_label: dict[str, list[str]] = {}
+    for node_id in shortened:
+        label, _, key = node_id.partition(":")
+        by_label.setdefault(label, []).append(key)
+    missing = []
+    for label, keys in by_label.items():
+        try:
+            found = {str(r[0]) for r in service.engine.execute(
+                f"MATCH (n:{label}) WHERE n.id IN $keys RETURN n.id", {"keys": keys}).rows}
+        except GragError:
+            found = set()
+        missing += [f"{label}:{k}" for k in keys if k not in found]
+    if missing:
+        raise NotFoundError(f"No node has the ID {', '.join(missing)}.", hint=DISPLAY_ONLY_HINT)
 
 
 @_return_errors
@@ -367,8 +404,9 @@ def upsert_nodes(service: GragService, nodes: Sequence[UpsertNode | dict], edges
     created, recorded (prior version retained), or not_recorded (overwritten without history —
     a guard alone does not retain the prior body). See the skill's memory reference.
     """
-    req = UpsertNodesRequest(nodes=[UpsertNode.model_validate(n) for n in nodes], edges=_canonical_edges(service, edges or []), operation_id=operation_id)
-    return _summary_json(service.upsert_nodes(req))
+    req = UpsertNodesRequest(nodes=[UpsertNode.model_validate(n) for n in nodes], edges=[UpsertEdge.model_validate(e) for e in edges or []], operation_id=operation_id)
+    with _display_only_hint(service, _edge_ids(req.edges)):
+        return _summary_json(service.upsert_nodes(req))
 
 
 @_return_errors
@@ -379,8 +417,9 @@ def upsert_edges(service: GragService, edges: Sequence[UpsertEdge | dict], opera
     lost responses with the exact operation_id and payload. Returns counts, warnings and
     revisions.
     """
-    req = UpsertEdgesRequest(edges=_canonical_edges(service, edges), operation_id=operation_id)
-    return _summary_json(service.upsert_edges(req))
+    req = UpsertEdgesRequest(edges=[UpsertEdge.model_validate(e) for e in edges], operation_id=operation_id)
+    with _display_only_hint(service, _edge_ids(req.edges)):
+        return _summary_json(service.upsert_edges(req))
 
 
 @_return_errors
@@ -490,11 +529,7 @@ def get_context(
     a record. _source_changed lists cited files changed since a tracked record was saved. Page mode (text_property) does not project _revision; read without it first.
     Budgets are UTF-8/4 estimates (256..32768) bounding this text reply; use Cypher for exact structured projections.
     """
-    if service.config.mcp_compact_ids:
-        from grag.core.compact_ids import resolve_node_id
-
-        keys = service.compact_repo_keys()
-        node_ids = [resolve_node_id(i, keys) for i in node_ids]
+    _refuse_missing_shortened(service, node_ids)
     resp = service.get_context(
         ContextRequest(
             node_ids=node_ids, hops=hops, token_budget=token_budget,

@@ -21,6 +21,7 @@ from contextvars import ContextVar
 from typing import Any, Literal, ParamSpec, TypeVar
 
 from grag.core.compact_ids import display as display_id
+from grag.core.compact_ids import prepare as prepare_ids
 from grag.core.limits import bounded_work, charge
 from grag.core.types import (
     PROVENANCE_SOURCE,
@@ -201,6 +202,9 @@ def pack_context(
     ``reserve`` names neighbors to admit as compact citations (citation and
     lifecycle fields only, plus one connecting edge) before seed prose.
     """
+    # Compact MCP IDs (off by default): check every ID this context may show at once.
+    prepare_ids([*(n.id for n in subgraph.nodes), *(x for e in subgraph.edges for x in (e.source, e.target)),
+                 *(e.node_id for e in excerpts or [])])
 
     def public(props: dict[str, Any]) -> dict[str, Any]:
         return {

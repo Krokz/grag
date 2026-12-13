@@ -1,8 +1,8 @@
 """Experimental MCP compact repository keys (GragConfig.mcp_compact_ids).
 
-Identity is structural: only the repository slot of a code label's ID is ever
-formatted or expanded. Every other key, text and property is rendered and stored
-exactly as given, even when it equals or contains a repository key or an alias.
+Aliases are display-only: only the repository slot of a code label's ID is ever
+formatted, never into an existing key, and no input is ever expanded. Every key,
+text and property a caller sends is read and stored exactly as given.
 """
 
 from __future__ import annotations
@@ -18,10 +18,9 @@ from grag.core.compact_ids import (
     FOOTER_KEY,
     aliases,
     display,
-    resolve_key,
-    resolve_node_id,
+    looks_shortened,
+    repo_keys,
 )
-from grag.core.errors import ConflictError, NotFoundError
 from grag.core.serialize import estimate_tokens
 from grag.mcp_server import server as mcp_server
 from grag.service import GragService
@@ -63,29 +62,11 @@ def test_display_formats_only_the_repository_slot_of_code_ids():
     assert display(f"Function:{full}:m.py#f", {}) == f"Function:{full}:m.py#f"
 
 
-def test_resolve_expands_only_code_slots_and_refuses_unsafe_aliases():
-    k1, k2 = _key("pkg", A + "1"), _key("pkg", A + "2")
-    keys = [k1, k2]
-    for full, alias in aliases(keys).items():
-        assert resolve_node_id(f"Function:{alias}:m.py#f", keys) == f"Function:{full}:m.py#f"
-        assert resolve_key("Repo", alias, keys) == full
-        # Any non-code label keeps its key, alias-shaped or not.
-        assert resolve_key("Note", alias, keys) == alias
-        assert resolve_key("Note", f"{alias}:m.py#f", keys) == f"{alias}:m.py#f"
-        # An alias-shaped path segment is data, not a slot.
-        path = f"Function:{full}:src/{alias}/m.py#f"
-        assert resolve_node_id(path, keys) == path
-    # Full or unknown-shaped keys pass through for the normal not-found handling.
-    assert resolve_key("Function", f"{k1}:m.py#f", keys) == f"{k1}:m.py#f"
-    assert resolve_key("Function", f"{_key('pkg', 'f' * 8)}:m.py", keys) == f"{_key('pkg', 'f' * 8)}:m.py"
-    assert resolve_key("Function", "notakey:m.py", keys) == "notakey:m.py"
-    with pytest.raises(ConflictError) as err:
-        resolve_key("Function", f"pkg-{A}:m.py#f", keys)
-    assert err.value.code == "ambiguous_compact_id"
-    with pytest.raises(NotFoundError):
-        resolve_key("Function", "pkg-deadbeef:m.py#f", keys)  # stale: no such repository
-    legacy = "pkg-1234abcd"
-    assert resolve_key("Function", f"{legacy}:x", [_key("pkg", "1234abcd"), legacy]) == f"{legacy}:x"
+def test_shape_is_used_for_messages_only():
+    full = _key("pkg", A)
+    assert looks_shortened(f"Function:pkg-{A}:m.py#f") and looks_shortened(f"Repo:pkg-{A}")
+    assert not looks_shortened(f"Function:{full}:m.py#f") and not looks_shortened(f"Note:pkg-{A}")
+    assert not looks_shortened("Function:notakey:m.py")
 
 
 # --- through the MCP tools ----------------------------------------------------
@@ -133,6 +114,23 @@ def _note(key: str, body: str) -> dict:
     return {"label": "Note", "key": key, "properties": {"body": body}, "source": "test"}
 
 
+def _keys(svc) -> list[str]:
+    return repo_keys(svc.engine)
+
+
+def _canonical(node_id: str, mapping: dict) -> str:
+    """What a client does with a displayed ID: expand its repository part from the footer map."""
+    label, _, key = node_id.partition(":")
+    repo, sep, rest = key.partition(":")
+    return f"{label}:{mapping.get(repo, repo)}{sep}{rest}"
+
+
+def _state(svc) -> list:
+    """Everything a refused call must leave unchanged."""
+    return [_cypher(svc, q) for q in ("MATCH (n:Note) RETURN n.id, n.body ORDER BY n.id",
+                                      "MATCH (a)-[e]->(b) RETURN a.id, label(e), b.id ORDER BY a.id, b.id")]
+
+
 def test_off_by_default_text_is_canonical(tmp_path, repos):
     assert GragConfig().mcp_compact_ids is False
     svc = _service(tmp_path, False, *repos)
@@ -156,9 +154,8 @@ def test_search_formats_code_ids_and_measures_the_text(tmp_path, repos):
         for line in text.rsplit("\n---\n", 1)[0].splitlines():  # every ID position is compact
             for ident in [line.split(" ", 1)[0], *re.findall(r"-\[[^\]]*\]-> (\S+)", line)]:
                 assert not re.match(r"^(Function|Module|Repo|Class|Constant):pkg-[0-9a-f]{64}", ident), line
-        keys = svc.compact_repo_keys()
         for seed in footer["seeds"]:
-            canonical = resolve_node_id(seed["id"], keys)
+            canonical = _canonical(seed["id"], mapping)
             assert _cypher(svc, f"MATCH (n) WHERE n.id = '{canonical.split(':', 1)[1]}' RETURN count(n)") == [[1]]
         resp = svc.search_knowledge(SearchRequest(query="parse widget tokens", top_k=4, hops=1), surface="mcp")
         assert mcp_retrieval_text(resp) == text
@@ -196,53 +193,159 @@ def test_alias_shaped_note_keys_and_literal_text_are_user_data(tmp_path, repos, 
         svc.close()
 
 
-def test_note_to_function_edges_store_canonical_ids_and_replay(tmp_path, repos):
+def test_canonical_ids_link_store_and_replay(tmp_path, repos):
     svc = _service(tmp_path, True, *repos)
     try:
         _notes(svc)
-        amap = aliases(svc.compact_repo_keys())
-        fulls = {f.split(":")[0]: f for (f,) in _cypher(svc, "MATCH (f:Function) RETURN f.id")}
-        (k1, f1), (k2, f2) = sorted(fulls.items())
-        alias1, alias2 = amap[k1] + f1[len(k1):], amap[k2] + f2[len(k2):]
-        edge = {"type": "NOTE_ON", "from_label": "Note", "from_key": "n1", "to_label": "Function", "to_key": alias1}
+        f1, f2 = sorted(f for (f,) in _cypher(svc, "MATCH (f:Function) RETURN f.id"))
+        edge = {"type": "NOTE_ON", "from_label": "Note", "from_key": "n1", "to_label": "Function", "to_key": f1}
         first = json.loads(mcp_server.upsert_nodes(svc, [_note("n1", "uses")], [edge], operation_id="op"))
         assert first["edges"] == 1 and not first["replayed"]
-        # The same target spelled in full is the same canonical request: it replays.
-        again = json.loads(mcp_server.upsert_nodes(svc, [_note("n1", "uses")], [{**edge, "to_key": f1}],
-                                                   operation_id="op"))
+        again = json.loads(mcp_server.upsert_nodes(svc, [_note("n1", "uses")], [edge], operation_id="op"))
         assert again["replayed"] is True
-        # A distinct target under the same operation_id is a conflict, never a rebind.
-        other = mcp_server.upsert_nodes(svc, [_note("n1", "uses")], [{**edge, "to_key": alias2}], operation_id="op")
-        assert other.startswith("ERROR")
+        other = mcp_server.upsert_nodes(svc, [_note("n1", "uses")], [{**edge, "to_key": f2}], operation_id="op")
+        assert other.startswith("ERROR")  # a distinct target under one operation_id is a conflict
         assert not mcp_server.upsert_nodes(svc, [_note("n2", "also")]).startswith("ERROR")
-        via_edges = {**edge, "from_key": "n2", "to_key": alias2}
-        assert json.loads(mcp_server.upsert_edges(svc, [via_edges]))["edges"] == 1
-        stored = sorted(_cypher(svc, "MATCH (n:Note)-[:NOTE_ON]->(f:Function) RETURN n.id, f.id"))
-        assert stored == [["n1", f1], ["n2", f2]]
-        assert mcp_server.get_context(svc, [f"Function:{alias1}"], hops=0) == \
-            mcp_server.get_context(svc, [f"Function:{f1}"], hops=0)
+        assert json.loads(mcp_server.upsert_edges(svc, [{**edge, "from_key": "n2", "to_key": f2}]))["edges"] == 1
+        assert sorted(_cypher(svc, "MATCH (n:Note)-[:NOTE_ON]->(f:Function) RETURN n.id, f.id")) == [["n1", f1], ["n2", f2]]
     finally:
         svc.close()
 
 
-def test_stale_ambiguous_and_missing_references_change_nothing(tmp_path, repos):
+def test_displayed_aliases_are_refused_as_input_and_change_nothing(tmp_path, repos):
+    """Copying a displayed ID into a read or a write is refused with the expansion rule, on
+    both edge APIs, in both endpoint directions; stored state is unchanged after each."""
+    svc = _service(tmp_path, True, *repos)
+    try:
+        _notes(svc)
+        assert not mcp_server.define_schema(svc, rel_tables=[
+            {"name": "EXPLAINED_BY", "from_label": "Function", "to_label": "Note"}]).startswith("ERROR")
+        assert not mcp_server.upsert_nodes(svc, [_note("n1", "x")]).startswith("ERROR")
+        text = mcp_server.search_knowledge(svc, "parse widget tokens", top_k=4, hops=0)
+        footer = _footer(text)
+        shown = footer["seeds"][0]["id"]
+        assert shown != _canonical(shown, footer[FOOTER_KEY])
+        key = shown.split(":", 1)[1]
+        to_fn = {"type": "NOTE_ON", "from_label": "Note", "from_key": "n1", "to_label": "Function", "to_key": key}
+        from_fn = {"type": "EXPLAINED_BY", "from_label": "Function", "from_key": key, "to_label": "Note", "to_key": "n1"}
+        before = _state(svc)
+        for out in (mcp_server.upsert_edges(svc, [to_fn]), mcp_server.upsert_edges(svc, [from_fn]),
+                    mcp_server.upsert_nodes(svc, [_note("n1", "changed")], [to_fn]),
+                    mcp_server.upsert_nodes(svc, [_note("n3", "new")], [from_fn]),
+                    mcp_server.get_context(svc, [shown], hops=0)):
+            assert out.startswith("ERROR") and "display-only" in out and FOOTER_KEY in out, out
+            assert _state(svc) == before
+        # The documented expansion gives the canonical ID, which works.
+        canonical = _canonical(shown, footer[FOOTER_KEY])
+        assert "ERROR" not in mcp_server.get_context(svc, [canonical], hops=0)[:5]
+        assert json.loads(mcp_server.upsert_edges(svc, [{**to_fn, "to_key": canonical.split(":", 1)[1]}]))["edges"] == 1
+    finally:
+        svc.close()
+
+
+def test_literal_function_with_the_displayed_key_is_itself(tmp_path, repos):
+    """The v5 review case: a real Function whose key equals the indexed one's alias form."""
+    svc = _service(tmp_path, True, repos[0])
+    try:
+        full = _cypher(svc, "MATCH (f:Function) RETURN f.id")[0][0]
+        before = _footer(mcp_server.get_context(svc, [f"Function:{full}"], hops=0))["included_node_ids"][0]
+        short = before.split(":", 1)[1]
+        assert short != full
+        _notes(svc)
+        literal = {"label": "Function", "key": short, "properties": {"name": "literal_definition"}, "source": "test"}
+        assert not mcp_server.upsert_nodes(svc, [literal]).startswith("ERROR")
+        # The indexed function is now shown in full, so its displayed ID is no other node's.
+        shown = _footer(mcp_server.get_context(svc, [f"Function:{full}"], hops=0))
+        assert shown["included_node_ids"] == [f"Function:{full}"]
+        assert "literal_definition" in mcp_server.get_context(svc, [f"Function:{short}"], hops=0)
+        assert "Parse widget tokens" not in mcp_server.get_context(svc, [f"Function:{short}"], hops=0)
+        edge = {"type": "NOTE_ON", "from_label": "Note", "from_key": "t", "to_label": "Function", "to_key": short}
+        assert not mcp_server.upsert_nodes(svc, [_note("t", "ref")], [edge]).startswith("ERROR")
+        assert _cypher(svc, "MATCH (n:Note)-[:NOTE_ON]->(f:Function) RETURN f.id") == [[short]]
+        search = mcp_server.search_knowledge(svc, "parse widget tokens", top_k=4, hops=1)
+        assert f"Function:{short} " not in search.rsplit("\n---\n", 1)[0].replace(f"Function:{full}", "")
+    finally:
+        svc.close()
+
+
+def test_reference_from_an_earlier_snapshot_never_binds_to_a_replacement(tmp_path):
+    """Two index snapshots whose repository keys share eight hex digits (synthetic)."""
+    from unittest.mock import patch
+
+    cached = None
+    for letter in "ab":
+        repo = tmp_path / letter / "pkg"
+        repo.mkdir(parents=True)
+        (repo / "mod.py").write_text(f'def shared():\n    """implementation {letter}"""\n    return 1\n')
+        with patch("grag.ingest.code._repo_id", return_value="pkg-12345678" + letter * 56):
+            svc = _service(tmp_path / letter, True, repo)
+        try:
+            full = _cypher(svc, "MATCH (f:Function) RETURN f.id")[0][0]
+            if cached is None:
+                cached = _footer(mcp_server.get_context(svc, [f"Function:{full}"], hops=0))
+                continue
+            _notes(svc)
+            shown = cached["included_node_ids"][0]
+            stale_canonical = _canonical(shown, cached[FOOTER_KEY])
+            before = _state(svc)
+            for ref in (shown, stale_canonical):
+                out = mcp_server.get_context(svc, [ref], hops=0)
+                assert "implementation b" not in out
+                edge = {"type": "NOTE_ON", "from_label": "Note", "from_key": "t", "to_label": "Function",
+                        "to_key": ref.split(":", 1)[1]}
+                assert mcp_server.upsert_nodes(svc, [_note("t", "x")], [edge], operation_id=f"r-{ref}").startswith("ERROR")
+                assert _state(svc) == before
+            assert "ERROR" in mcp_server.get_context(svc, [shown], hops=0)[:5]
+        finally:
+            svc.close()
+
+
+def test_retry_after_reindex_replays_or_refuses_without_rebinding(tmp_path, repos):
+    from unittest.mock import patch
+
     svc = _service(tmp_path, True, repos[0])
     try:
         _notes(svc)
-        assert not mcp_server.upsert_nodes(svc, [_note("n1", "x")]).startswith("ERROR")
-        stale = {"type": "NOTE_ON", "from_label": "Note", "from_key": "n1", "to_label": "Function",
-                 "to_key": "pkg-deadbeef:mod.py#shared_helper"}
-        for out in (mcp_server.upsert_edges(svc, [stale]), mcp_server.upsert_nodes(svc, [_note("n1", "y")], [stale]),
-                    mcp_server.get_context(svc, ["Function:pkg-deadbeef:mod.py#shared_helper"], hops=0)):
-            assert out.startswith("ERROR") and "matches no indexed repository" in out, out
-        assert _cypher(svc, "MATCH ()-[e:NOTE_ON]->() RETURN count(e)") == [[0]]
-        assert _cypher(svc, "MATCH (n:Note) RETURN n.body") == [["x"]]  # the refused upsert wrote nothing
-        full = svc.compact_repo_keys()[0]
-        missing = mcp_server.get_context(svc, [f"Function:{aliases([full])[full]}:mod.py#nope"], hops=0)
+        full = _cypher(svc, "MATCH (f:Function) RETURN f.id")[0][0]
+        edge = {"type": "NOTE_ON", "from_label": "Note", "from_key": "n", "to_label": "Function", "to_key": full}
+        payload = ([_note("n", "uses")], [edge])
+        assert json.loads(mcp_server.upsert_nodes(svc, *payload, operation_id="op"))["edges"] == 1
+        assert not mcp_server.ingest_code(svc, [str(repos[0])]).startswith("ERROR")  # same checkout
+        assert json.loads(mcp_server.upsert_nodes(svc, *payload, operation_id="op"))["replayed"] is True
+        with patch("grag.ingest.code._repo_id", return_value="pkg-" + "c" * 64):  # moved: a new identity
+            assert not mcp_server.ingest_code(svc, [str(repos[1])]).startswith("ERROR")
+        assert json.loads(mcp_server.upsert_nodes(svc, *payload, operation_id="op"))["replayed"] is True
+        assert _cypher(svc, "MATCH (n:Note)-[:NOTE_ON]->(f:Function) RETURN f.id") == [[full]]
+    finally:
+        svc.close()
+
+
+def test_custom_tables_named_like_code_tables_are_literal(tmp_path):
+    """A graph without indexed code may define its own Function table; nothing is shortened
+    or expanded there, alias-shaped keys included."""
+    svc = _service(tmp_path, True)
+    try:
+        out = mcp_server.define_schema(svc, [{"name": "Function", "primary_key": "id", "properties": [{"name": "body"}]},
+                                             {"name": "Note", "primary_key": "id", "properties": [{"name": "body"}]}],
+                                       [{"name": "NOTE_ON", "from_label": "Note", "to_label": "Function"}])
+        assert not out.startswith("ERROR"), out
+        key = f"pkg-{A}:mod.py#f"
+        nodes = [{"label": "Function", "key": key, "properties": {"body": "MINE"}, "source": "t"}, _note("n", "x")]
+        edge = {"type": "NOTE_ON", "from_label": "Note", "from_key": "n", "to_label": "Function", "to_key": key}
+        assert not mcp_server.upsert_nodes(svc, nodes, [edge]).startswith("ERROR")
+        read = mcp_server.get_context(svc, [f"Function:{key}"], hops=1)
+        assert "MINE" in read and FOOTER_KEY not in _footer(read)
+        assert _cypher(svc, "MATCH (n:Note)-[:NOTE_ON]->(f:Function) RETURN f.id") == [[key]]
+    finally:
+        svc.close()
+
+
+def test_missing_full_ids_keep_the_normal_behaviour(tmp_path, repos):
+    svc = _service(tmp_path, True, repos[0])
+    try:
+        full = _keys(svc)[0]
+        missing = mcp_server.get_context(svc, [f"Function:{full}:mod.py#nope"], hops=0)
         assert not missing.startswith("ERROR") and _footer(missing)["included_node_ids"] == []
-        svc.compact_repo_keys = lambda: [_key("pkg", A + "1"), _key("pkg", A + "2")]  # type: ignore[method-assign]
-        out = mcp_server.get_context(svc, [f"Function:pkg-{A}:mod.py#f"], hops=0)
-        assert out.startswith("ERROR") and "ambiguous_compact_id" in out
     finally:
         svc.close()
 
@@ -250,7 +353,7 @@ def test_stale_ambiguous_and_missing_references_change_nothing(tmp_path, repos):
 def test_paged_text_keeps_repository_keys_verbatim(tmp_path, repos):
     svc = _service(tmp_path, True, repos[0])
     try:
-        full = svc.compact_repo_keys()[0]
+        full = _keys(svc)[0]
         short = aliases([full])[full]
         _notes(svc)
         body = " ".join(f"see {full}" for _ in range(400))
@@ -290,5 +393,35 @@ def test_audit_lists_v3_style_edges_without_changing_anything(tmp_path, repos):
     svc = GragService(GragConfig(db_path=db))
     try:
         assert _cypher(svc, "MATCH (n:Note)-[:LINK]->(m) RETURN n.id, m.id") == before
+    finally:
+        svc.close()
+
+
+def test_audit_lists_v4_shadowed_literals_and_memory_edges(tmp_path, repos):
+    """A V4-era graph: a literal Function keyed like the indexed one's alias, and an edge V4
+    would have sent to the indexed twin. The audit lists both and changes nothing."""
+    from compact_ids_audit import audit
+
+    svc = _service(tmp_path, False, repos[0])
+    db = svc.config.db_path
+    try:
+        full = _cypher(svc, "MATCH (f:Function) RETURN f.id")[0][0]
+        short = aliases(_keys(svc))[full.split(":")[0]] + full[full.index(":"):]
+        _notes(svc)
+        literal = {"label": "Function", "key": short, "properties": {"name": "literal"}, "source": "t"}
+        edge = {"type": "NOTE_ON", "from_label": "Note", "from_key": "n", "to_label": "Function", "to_key": full}
+        assert not mcp_server.upsert_nodes(svc, [literal, _note("n", "meant the literal")], [edge]).startswith("ERROR")
+        before = _cypher(svc, "MATCH (a)-[e]->(b) RETURN a.id, b.id ORDER BY a.id, b.id")
+    finally:
+        svc.close()
+    report = audit(db)
+    assert report["v4_shadowed_literals"] == [{"literal": f"Function:{short}", "twin": f"Function:{full}",
+                                               "twin_edges_from_memory": [{"type": "NOTE_ON", "other": "Note:n",
+                                                                           "direction": "in"}]}]
+    assert {"source": "Note:n", "type": "NOTE_ON", "target": f"Function:{full}"} in report["edges_from_memory_to_code"]
+    assert report["changed"] is False
+    svc = GragService(GragConfig(db_path=db))
+    try:
+        assert _cypher(svc, "MATCH (a)-[e]->(b) RETURN a.id, b.id ORDER BY a.id, b.id") == before
     finally:
         svc.close()

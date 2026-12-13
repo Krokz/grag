@@ -366,23 +366,29 @@ def mcp_retrieval_text(resp: SearchResponse | ContextResponse) -> str:
     return f"{context}\n\n---\n{footer}" if context else footer
 
 
+def _footer_ids(resp: SearchResponse | ContextResponse) -> list[str]:
+    ids = [*resp.included_node_ids, *(e.node_id for e in resp.text_excerpts)]
+    ids += [x for e in resp.subgraph.edges for x in (e.source, e.target)]
+    ids += [s.node.id for s in getattr(resp, "seeds", None) or []]
+    if (page := getattr(resp, "text_page", None)) is not None:
+        ids.append(page.node_id)
+    return ids
+
+
 def _compact_footer(resp: SearchResponse | ContextResponse, payload: dict) -> None:
     from grag.core.compact_ids import FOOTER_KEY, display, repo_of
 
     mapping = resp.id_aliases
-    shown = [*resp.included_node_ids, *(e.node_id for e in resp.text_excerpts)]
-    shown += [x for e in resp.subgraph.edges for x in (e.source, e.target)]
     if "included_node_ids" in payload:
         payload["included_node_ids"] = [display(i, mapping) for i in payload["included_node_ids"]]
     for excerpt in payload.get("text_excerpts", []):
         excerpt["node_id"] = display(excerpt["node_id"], mapping)
     for seed in payload.get("seeds", []):
-        shown.append(seed["id"])
         seed["id"] = display(seed["id"], mapping)
     if isinstance(payload.get("text_page"), dict):
-        shown.append(payload["text_page"]["node_id"])
         payload["text_page"]["node_id"] = display(payload["text_page"]["node_id"], mapping)
-    used = {mapping[r]: r for r in (repo_of(i) for i in shown) if r in mapping}
+    # Map only aliases this reply actually shows.
+    used = {mapping[r]: r for i in _footer_ids(resp) if display(i, mapping) != i and (r := repo_of(i))}
     if used:
         payload[FOOTER_KEY] = dict(sorted(used.items()))
 
@@ -391,8 +397,9 @@ def measure_response(resp: Response, surface: Surface = "rest") -> Response:
     # The estimate counts its own digits; converge before testing the budget.
     resp.token_estimator = current_token_estimator()
     if surface == "mcp":
-        from grag.core.compact_ids import current
+        from grag.core.compact_ids import current, prepare
 
+        prepare(_footer_ids(resp))  # footer IDs never shown in full key form by mistake
         resp.id_aliases = current()
     resp.response_token_estimate = 0
     while True:
