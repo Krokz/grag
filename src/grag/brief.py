@@ -331,7 +331,9 @@ def prompt_brief(client: GraphClient, prompt: str, *, cwd: str | None = None,
     if not chosen and not earlier:
         return "", {}
     anchors = _anchors(client, [n["id"] for n in chosen] + earlier)
-    changed = {node_id: changed_sources(anchors.get(node_id)) for node_id in [n["id"] for n in chosen] + earlier}
+    hashed: dict[str, str | None] = {}  # one read per cited file across records in this prompt
+    changed = {node_id: changed_sources(anchors.get(node_id), hashed)
+               for node_id in [n["id"] for n in chosen] + earlier}
     shown: dict[str, str] = {}
     records: list[dict] = []
     warnings: list[str] = []

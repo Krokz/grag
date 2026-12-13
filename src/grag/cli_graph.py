@@ -87,6 +87,15 @@ def _snapshot(client: GraphClient, node_id: str, sequence: int) -> dict:
     return {key: value for key, value in reply["subgraph"]["nodes"][0]["properties"].items() if value is not None}
 
 
+def _current_revision(client: GraphClient, label: str, key: str) -> str:
+    """The node's current guard token, or "absent" when it does not exist yet."""
+    _, _, primary = _node_schema(client, make_node_id(label, key))
+    literal = json.dumps(key, ensure_ascii=False)
+    result = client.call("cypher_query", QueryRequest(
+        cypher=f"MATCH (n:{label}) WHERE n.{primary}={literal} RETURN n", limit=1))
+    return result["rows"][0][0]["_revision"] if result["rows"] else "absent"
+
+
 def _print_mutation(result: dict, client: GraphClient, args: argparse.Namespace, node_id: str) -> None:
     revisions = result.get("revisions", {})
     if revisions:
@@ -164,13 +173,30 @@ def _remember(client: GraphClient, args: argparse.Namespace) -> None:
     # A new memory without --source records "grag remember"; an update keeps its provenance.
     # The owner decides which applies, so a retry sends the identical request.
     track = args.track_history or args.reason is not None
+    expected = args.expected_revision
+    if expected is None and (args.create_only or (track and not args.overwrite)):
+        expected = "absent"
+    observed = None
+    if expected is None and track and args.overwrite:
+        # Overwrite with history: guard against the revision read just now, so a
+        # concurrent edit still conflicts instead of being lost. The read is an
+        # attempt-local check, not caller intent, so an exact retry still replays.
+        observed = _current_revision(client, args.label, key)
     result = client.call("upsert_nodes", UpsertNodesRequest(nodes=[UpsertNode(
         label=args.label, key=key, properties=properties, source=args.source,
         create_source="grag remember" if args.source is None else None,
-        expected_revision=args.expected_revision or ("absent" if track else None),
+        expected_revision=expected, observed_revision=observed,
         evidence=EvidenceUpdate(reason=args.reason) if track else None,
     )], operation_id=args.operation_id, anchor_roots=[str(project_root())]))
-    _print_mutation(result, client, args, make_node_id(args.label, key))
+    node_id = make_node_id(args.label, key)
+    if result.get("history", {}).get(node_id) == "not_recorded" and not args.overwrite:
+        result.setdefault("warnings", []).append(
+            f"{node_id} already existed and was replaced without history or a revision guard; "
+            "its previous text is not recoverable. Use --create-only to refuse existing IDs, "
+            "--expected-revision (from grag inspect) for guarded edits, --track-history for "
+            "history, or --overwrite to confirm a deliberate replacement and silence this warning."
+        )
+    _print_mutation(result, client, args, node_id)
     notice = _anchor_notice(client)
     if notice:
         print(notice, file=sys.stderr)
@@ -222,6 +248,11 @@ def graph_command(args: argparse.Namespace, cfg: GragConfig) -> int:
         raise ConfigurationError("remember --operation-id requires --id so retries address the same memory.")
     if args.cmd == "inspect" and args.history_before is not None and not args.history:
         raise ConfigurationError("--history-before continues a history listing; add --history.")
+    if args.cmd == "remember" and args.overwrite and args.expected_revision:
+        raise ConfigurationError("remember --overwrite replaces whatever is current; drop --expected-revision, "
+                                 "or drop --overwrite to guard the edit.")
+    if args.cmd == "remember" and args.create_only and (args.overwrite or args.expected_revision):
+        raise ConfigurationError("remember --create-only cannot be combined with --overwrite or --expected-revision.")
     if args.cmd == "retire" and args.expected_revision == "absent":
         raise ConfigurationError("retire requires an existing revision token; use grag inspect Label:key first.")
     with GraphClient(cfg) as client:

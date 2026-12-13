@@ -12,9 +12,13 @@ Bulky vector payloads (VECTOR_PROPS) are never rendered; `_source` becomes the
 from __future__ import annotations
 
 import datetime as _dt
+import functools
 import json
-from collections.abc import Callable
-from typing import Any
+import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Literal, ParamSpec, TypeVar
 
 from grag.core.limits import bounded_work, charge
 from grag.core.types import (
@@ -38,9 +42,56 @@ _HIDDEN_PROPS = {"_source_files"}
 _CITATION_PROPS = {PROVENANCE_SOURCE, "line_start", "line_end", "status", "_revision", *_SAFETY_PROPS}
 
 
-def estimate_tokens(text: str) -> int:
-    """Deterministic size estimate, not a model-specific tokenizer count."""
-    return (len(text.encode("utf-8")) + 3) // 4
+TokenEstimator = Literal["bytes", "hex"]
+_ESTIMATOR: ContextVar[TokenEstimator] = ContextVar("grag_token_estimator", default="bytes")
+# Lowercase hex runs (SHA-256 revisions, repository keys inside code IDs).
+# BPE tokenizers split these into roughly 3 tokens per 5 characters, more than
+# twice the bytes/4 rate, and they dominate code-search replies.
+_HEX_RUN = re.compile(r"[0-9a-f]{16,}")
+_HEX_TOKENS_PER_CHAR = 0.6
+
+
+def estimate_tokens(text: str, estimator: TokenEstimator | None = None) -> int:
+    """Deterministic size estimate, not a model-specific tokenizer count.
+
+    ``bytes`` (default): UTF-8 bytes / 4, rounded up. ``hex``: the same for
+    ordinary text, plus 0.6 per character of each lowercase hex run of 16+
+    characters. Neither is an upper bound for any particular model.
+    """
+    method = estimator or _ESTIMATOR.get()
+    size = len(text.encode("utf-8"))
+    if method == "bytes":
+        return (size + 3) // 4
+    hex_chars = sum(m.end() - m.start() for m in _HEX_RUN.finditer(text))
+    return (size - hex_chars + 3) // 4 + -(-hex_chars * 3 // 5)
+
+
+@contextmanager
+def token_estimator(name: TokenEstimator) -> Iterator[None]:
+    """Select the estimator used by packing and response measurement in this context."""
+    token = _ESTIMATOR.set(name)
+    try:
+        yield
+    finally:
+        _ESTIMATOR.reset(token)
+
+
+def current_token_estimator() -> TokenEstimator:
+    return _ESTIMATOR.get()
+
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def uses_config_estimator(fn: Callable[P, R]) -> Callable[P, R]:
+    """Run a retrieval entry point ``fn(engine, config, ...)`` under config.token_estimator."""
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        config = args[1] if len(args) > 1 else kwargs.get("config")
+        with token_estimator(getattr(config, "token_estimator", "bytes")):
+            return fn(*args, **kwargs)
+    return wrapper
 
 
 def with_freshness(text: str, freshness: FreshnessReport) -> str:
@@ -135,6 +186,7 @@ def pack_context(
     *,
     measure: Callable[[PackedContext], int] | None = None,
     excerpts: list[TextExcerpt] | None = None,
+    reserve: list[str] | None = None,
 ) -> PackedContext:
     """Pack complete values and coherent edges, with explicit omission counts.
 
@@ -145,6 +197,8 @@ def pack_context(
     keeps its short preview, and later filling still considers whole docstrings.
     Property values stay whole. Optional exact excerpts are separately marked
     partial evidence; the omitted full STRING remains available through paging.
+    ``reserve`` names neighbors to admit as compact citations (citation and
+    lifecycle fields only, plus one connecting edge) before seed prose.
     """
 
     def public(props: dict[str, Any]) -> dict[str, Any]:
@@ -279,6 +333,26 @@ def pack_context(
         node.properties.update(citation)
         if cost(build(kept_nodes, kept_edges)) > token_budget:
             node.properties.clear()
+    # Reserved neighbors: a compact citation (path, lines, guard) plus one
+    # connecting edge, admitted before seed prose so a relevant neighbor is not
+    # crowded out by seed docstrings. Callers choose which ids qualify.
+    node_by_id = {n.id: n for n in nodes}
+    for nid in reserve or []:
+        neighbor = node_by_id.get(nid)
+        if neighbor is None or nid in kept_ids:
+            continue
+        links = [e for e in adjacent.get(nid, []) if {e.source, e.target} <= kept_ids | {nid}]
+        if not links:
+            continue
+        compact = neighbor.model_copy(update={"properties": {k: v for k, v in neighbor.properties.items() if k in _CITATION_PROPS}})
+        bare = links[0].model_copy(update={"properties": {}})
+        if cost(build([*kept_nodes, compact], [*kept_edges, bare])) > token_budget:
+            continue
+        kept_nodes.append(compact)
+        kept_ids.add(nid)
+        kept_edges.append(bare)
+        edge_ids.add(links[0].id)
+
     priority = {
         # Current handoff fields precede potentially historical narrative.
         # This controls field packing, never task ranking or lifecycle truth.
@@ -287,7 +361,10 @@ def pack_context(
                                        "body", "text", "rationale", "docstring", "description",
                                        "title", "name", "status", "signature"))
     }
-    secondary = {"id", "path", "language", "is_method", "meta", "heading_path", "ingested_at", "git_commit", "git_branch"}
+    # Housekeeping and diagnostics: filled only after every admitted record and
+    # neighbor has its evidence. Module.code_coverage is a multi-KB JSON report.
+    secondary = {"id", "path", "language", "is_method", "meta", "heading_path", "ingested_at", "git_commit", "git_branch",
+                 "code_coverage"}
     excerpt_map: dict[tuple[str, str], list[TextExcerpt]] = {}
     for excerpt in excerpts or []:
         excerpt_map.setdefault((excerpt.node_id, excerpt.property), []).append(excerpt)

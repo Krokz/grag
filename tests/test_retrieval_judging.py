@@ -187,6 +187,31 @@ def test_document_success_cannot_mask_a_code_navigation_regression():
         regressions(report, baseline)
 
 
+def test_mcp_gate_tracks_before_packing_recall_and_refuses_other_surfaces():
+    metrics = {"candidate_hit": True, "top1_useful": False, "packed_navigation_hit": False, "selected_first_useful": 2}
+    report = {"corpus_commit": "pin", "corpus_sha256": "corpus", "judgments_sha256": "gold", "source_policy": "policy",
+              "code_gold_sha256": "fixed-code", "code_summary": [], "surface": "mcp",
+              "variant": "baseline", "embeddings": False, "runtime": {}, "summary": [], "results": [{
+                  "scope": "code", "case": "neighbor", "category": "natural", "batch": "test", "hops": 1, "budget": 2000,
+                  **metrics, "returned_seeds": ["seed"],
+                  "code_navigation": {**metrics, "prepack_relevant_ids": ["Function:x#target"]},
+              }]}
+    baseline = compact_baseline(report)
+    assert baseline["surface"] == "mcp"
+    assert baseline["results"][0]["code_navigation"]["prepack_hit"] is True
+    assert not regressions(report, baseline)
+    # Losing the neighbor before packing is a regression even if delivery was already missing.
+    report["results"][0]["code_navigation"]["prepack_relevant_ids"] = []
+    failures = regressions(report, baseline)
+    assert [(f["gold"], f["metric"]) for f in failures] == [("code_navigation", "prepack_hit")]
+    rest = {**report, "surface": "rest"}
+    with pytest.raises(ValueError, match="surface"):
+        regressions(rest, baseline)
+    # The REST baseline format is unchanged: no surface key, no prepack metric.
+    assert "surface" not in compact_baseline(rest)
+    assert "prepack_hit" not in compact_baseline(rest)["results"][0]["code_navigation"]
+
+
 def test_table_rrf_ignores_input_order_but_cannot_calibrate_singletons():
     def hit(label, key, score):
         return ScoredNode(node=NodeRecord(id=f"{label}:{key}", label=label), score=score, match="fts")

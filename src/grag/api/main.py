@@ -368,7 +368,7 @@ def create_app(config: GragConfig) -> FastAPI:
                        else "reopen_required" if runtime and runtime["writer_state"] != "ready" else "ok"),
             "version": grag.__version__,
             "capabilities": {"ingestion_scope": 2, "snapshot_format": 2, "passive_diagnostics": 1, "memory_preset": 1,
-                             "anchor_roots": 1, "brief_hook": 1, "create_source": 1},
+                             "anchor_roots": 1, "brief_hook": 1, "create_source": 1, "observed_guard": 1},
             "database_id": identity,
             "server_id": database_identity(server_target),
             "pid": os.getpid(),

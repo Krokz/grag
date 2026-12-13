@@ -30,6 +30,8 @@ These commands use the same database resolution and owner routing as ingestion:
 | `remember --label NAME` / `--source SOURCE` | `Memory` / `grag remember` for a new memory | Selects the table and provenance. An update without `--source` keeps the stored source, and with it the record's cited-file checks. Omitting the text requires `--id`. |
 | `remember --expected-revision TOKEN` | unset | Guards an edit against the revision returned by an earlier read. |
 | `remember --track-history` / `--reason TEXT` | off / unset | Since 0.10.0: either enables correction history; create-only without an explicit revision guard. |
+| `remember --create-only` | off | Refuses an existing ID with a conflict; no history unless `--track-history`. |
+| `remember --overwrite` | off | Confirms a deliberate replacement (silences the replacement warning). With `--track-history`/`--reason`, guards against the revision read just before writing so the old value enters history. That read is a per-attempt concurrency check, not part of retry identity: rerunning the exact command with the same `--operation-id` replays the original receipt. |
 | `remember/retire --operation-id ID` | unset | Since 0.10.0: durable receipt for an exact retry; `remember` requires `--id`. Replay revisions describe the original commit. |
 | `inspect Label:key` | — | Since 0.10.0: reads current content and revision, including excluded evidence. Ordinary query limits apply; no context token budget. |
 | `inspect --history` / `--revision N` | off / unset | Preview: `--history` adds the correction history and the full version the last correction replaced; `--revision N` shows one saved version by history sequence (not a revision token). Mutually exclusive; `--history-before N` continues a long history. |
