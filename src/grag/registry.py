@@ -90,6 +90,7 @@ class ServiceRegistry:
                     svc.start_background_embedding()
                 if self.config.auto_refresh_code:
                     svc.enable_auto_refresh()
+                svc.enable_brief_refresh()
                 self._services[key] = svc
         return svc
 

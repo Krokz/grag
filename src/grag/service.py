@@ -13,8 +13,10 @@ import logging
 import math
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, Concatenate, Literal, ParamSpec, TypeVar
 
 from pydantic import BaseModel
@@ -173,6 +175,12 @@ class GragService:
         self._shutdown_error: str | None = None
         # Drift detector for indexed checkouts (serving processes only).
         self.refresher: CodeIndexRefresher | None = None
+        # Push-brief directories this owner refreshes after memory writes
+        # (serving processes only; see enable_brief_refresh).
+        self.brief_targets: set[Path] = set()
+        self._brief_refresh = False
+        self._brief_pending = False
+        self._brief_lock = threading.Lock()
 
     @contextmanager
     def operation(self) -> Iterator[None]:
@@ -286,6 +294,63 @@ class GragService:
     def embedding_status(self) -> dict | None:
         return None if self.embed_worker is None else self.embed_worker.status()
 
+    # -- push-brief refresh -----------------------------------------------------------
+
+    def enable_brief_refresh(self) -> None:
+        """Refresh known push-brief directories after committed memory writes from any
+        surface (REST, MCP, CLI through this owner). Directories are learned from
+        hook events' cwd, writes' anchor roots and a database kept in a checkout's
+        .grag folder. A refresh runs in the background and never changes a write's
+        reply; its failure leaves the brief's stale mark for the next hook."""
+        from grag.brief import brief_dir
+
+        self._brief_refresh = True
+        db = self.config.db_path
+        if db is not None and str(db) != ":memory:":
+            target = brief_dir(Path(db).expanduser().resolve().parent)
+            if target is not None:
+                self.brief_targets.add(target)
+
+    def note_brief_target(self, target: Path | None) -> None:
+        if target is not None and self._brief_refresh:
+            self.brief_targets.add(target)
+
+    def _after_memory_write(self, req: UpsertNodesRequest) -> None:
+        from grag.brief import MEMORY_LABELS, brief_dir, mark_stale
+
+        if not self._brief_refresh or not any(node.label in MEMORY_LABELS for node in req.nodes):
+            return
+        for root in req.anchor_roots:
+            self.note_brief_target(brief_dir(root))
+        if not self.brief_targets:
+            return
+        for target in list(self.brief_targets):
+            try:
+                mark_stale(target)
+            except OSError:
+                log.warning("could not mark the push brief at %s stale", target, exc_info=True)
+        with self._brief_lock:
+            if self._brief_pending:
+                return
+            self._brief_pending = True
+        threading.Thread(target=self._refresh_briefs, name="grag-brief-refresh", daemon=True).start()
+
+    def _refresh_briefs(self) -> None:
+        from grag.brief import reconcile
+        from grag.client import GraphClient
+
+        time.sleep(0.2)  # coalesce a burst of writes into one sync
+        with self._brief_lock:
+            self._brief_pending = False
+        if self._closing:
+            return
+        client = GraphClient(self.config)
+        client.service = self
+        for target in list(self.brief_targets):
+            error = reconcile(client, target)
+            if error:
+                log.warning("push brief refresh failed for %s: %s (the next hook retries)", target, error)
+
     # -- code-index auto refresh ---------------------------------------------------
 
     def enable_auto_refresh(self) -> None:
@@ -366,6 +431,8 @@ class GragService:
         summary = upsert_nodes(self.engine, self.config, req)
         if self.embed_worker is not None and not summary.replayed:
             self.embed_worker.wake()
+        if not summary.replayed:
+            self._after_memory_write(req)
         return summary
 
     @_operation
