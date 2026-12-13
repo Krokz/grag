@@ -14,6 +14,15 @@ symbol name (symbol lookup), ``question`` asks in prose (behavior question), and
 target reached the retrieved graph before packing; ``cited`` whether the reply
 carries it with a source and line that point at its ``def``. This measures
 local retrieval only, not agent answers or end-to-end savings.
+
+Replies cite absolute source paths, so a longer checkout path costs tokens and,
+at a budget edge, changes what fits. The sources are therefore copied (hashes
+checked) to a staging folder whose path has exactly ``STAGE_CHARS`` characters,
+so results do not depend on where the checkout lives; citations still resolve
+to the staged files. The staging folder has a fixed name under the system
+temporary folder, because code IDs derive from the checkout path and a random
+name changed tie-breaks from run to run (one run at a time per machine). ``response_token_estimate`` is the real wire cost at that
+path length.
 """
 
 from __future__ import annotations
@@ -21,6 +30,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -45,6 +55,27 @@ QUESTIONS = {
     "prepare_content_length": "Where is Content-Length set based on the request body?",
 }
 MODES = ("exact", "question", "function")
+# Length of the staged package path (…/requests). Fits the default temporary
+# folder on Linux, macOS and Windows; a longer TMPDIR is refused, not padded over.
+STAGE_CHARS = 96
+
+
+def stage(source: Path, root: Path) -> Path:
+    """Copy the pinned *.py sources to <root>/<padding>/requests, a path of exactly
+    STAGE_CHARS characters, and verify the copies byte for byte."""
+    base = root.resolve()
+    pad = STAGE_CHARS - len(str(base / "p" / "requests")) + 1
+    if pad < 1:
+        raise SystemExit(f"Temporary folder {base} is too long for {STAGE_CHARS}-character staging; "
+                         "point TMPDIR at a shorter folder.")
+    target = base / ("p" * pad) / "requests"
+    target.mkdir(parents=True)
+    for path in sorted(source.glob("*.py")):
+        shutil.copy2(path, target / path.name)
+        if (target / path.name).read_bytes() != path.read_bytes():
+            raise SystemExit(f"Staged copy of {path.name} differs from the source")
+    assert len(str(target)) == STAGE_CHARS
+    return target
 
 
 def _is_target(node, name: str) -> bool:
@@ -66,10 +97,15 @@ def evaluate(source: Path, *, budgets=(2000, 4000), hops=(0, 1)) -> dict:
         raise SystemExit(f"Expected Requests {VERSION}, found {version.get('__version__')}")
     files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(source.glob("*.py"))}
     rows = []
+    # A fixed staging folder: code IDs derive from the checkout path, and a random
+    # folder name changed tie-breaks (and token counts) from run to run.
+    stage_root = Path(tempfile.gettempdir()) / f"grag-requests-{VERSION}-stage"
+    shutil.rmtree(stage_root, ignore_errors=True)
     with tempfile.TemporaryDirectory(prefix="grag-requests-") as work:
+        staged = stage(source, stage_root)
         service = GragService(GragConfig(db_path=Path(work) / "requests.lbdb", buffer_pool_size=128 * 1024**2))
         try:
-            service.ingest_code(CodeIngestRequest(paths=[str(source)]))
+            service.ingest_code(CodeIngestRequest(paths=[str(staged)]))
             for name, question in QUESTIONS.items():
                 for mode in MODES:
                     for hop in hops:
@@ -89,6 +125,7 @@ def evaluate(source: Path, *, budgets=(2000, 4000), hops=(0, 1)) -> dict:
                             })
         finally:
             service.close()
+            shutil.rmtree(stage_root, ignore_errors=True)
     summary = {}
     for row in rows:
         key = f"{row['mode']} hops={row['hops']} budget={row['budget']}"
@@ -96,12 +133,15 @@ def evaluate(source: Path, *, budgets=(2000, 4000), hops=(0, 1)) -> dict:
         entry["cases"] += 1
         for metric in ("prepack", "cited", "top1"):
             entry[metric] += row[metric]
-    return {"requests_version": VERSION, "files": files, "results": rows, "summary": summary}
+    return {"requests_version": VERSION, "files": files, "staged_path_chars": STAGE_CHARS,
+            "results": rows, "summary": summary}
 
 
 def compare(before: dict, after: dict) -> list[str]:
     if before["files"] != after["files"]:
         raise SystemExit("Incomparable: different Requests sources")
+    if before.get("staged_path_chars") != after.get("staged_path_chars"):
+        raise SystemExit("Incomparable: different staged path lengths (or a report from before staging)")
     old = {(r["case"], r["mode"], r["hops"], r["budget"]): r for r in before["results"]}
     lines, losses = [], 0
     for row in after["results"]:

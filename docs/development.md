@@ -355,7 +355,10 @@ A second, opt-in corpus checks the same idea outside grag's own sources:
 uses a local Requests v2.32.5 checkout or sdist (no download) and reports symbol
 lookups (`exact`), behavior questions (`question`) and Function-filtered questions
 per hop and budget. `--compare earlier.json` lists per-case gains and losses and
-fails on a loss. Ordinary `pytest` never runs it.
+fails on a loss. Ordinary `pytest` never runs it. It copies the sources (hashes
+checked) to a fixed-name staging folder whose path is exactly 96 characters, so
+reports are identical from any checkout location and across runs; earlier reports,
+built from the checkout path itself, are refused by `--compare`.
 
 Use `--hops 0 1 2` for an additional expansion diagnostic: a chunk can need two
 hops through its section to reach a mentioned function. This produces a different
