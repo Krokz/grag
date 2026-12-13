@@ -351,3 +351,56 @@ def test_similarity_is_only_reported_on_request(graph):
         asked = client.call("search_knowledge", SearchRequest(query="router retry budget", top_k=3, similarity=True))
     assert "similarity" not in plain and "similarity_model" not in plain
     assert "similarity" in SearchResponse.model_fields and asked.get("similarity") == {}  # FTS-only: no cosine
+
+
+def test_owner_hook_endpoint_matches_the_in_process_hook(graph, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from grag.api.main import create_app
+    from grag.config import database_identity
+
+    config, _ = graph
+    event = {"hook_event_name": "UserPromptSubmit", "session_id": "api", "cwd": ".",
+             "prompt": "Remind me how the router retry budget and deadline work for slow upstream calls."}
+    identity = database_identity(config.db_path)
+    with TestClient(create_app(config)) as http:
+        assert http.post("/api/brief/hook/claude", json=event).status_code == 409  # no identity: not for us
+        assert http.post("/api/brief/hook/claude", json=event, headers={"x-grag-server-id": "0" * 64}).status_code == 409
+        assert http.post("/api/brief/hook/cursor", json=event, headers={"x-grag-server-id": identity}).status_code == 404
+        reply = http.post("/api/brief/hook/claude", json=event, headers={"x-grag-server-id": identity})
+        assert reply.status_code == 200
+        assert "Two retries" in json.loads(reply.text)["hookSpecificOutput"]["additionalContext"]
+        again = http.post("/api/brief/hook/claude", json=event, headers={"x-grag-server-id": identity})
+        assert again.status_code == 200 and again.text == ""  # same session state as the CLI hook
+
+
+def _hook_lite():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("hook_lite", Path(brief.__file__).with_name("hook_lite.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_hook_lite_imports_nothing_from_grag_and_falls_back_without_an_owner(tmp_path, monkeypatch):
+    import ast
+    from pathlib import Path
+
+    source = Path(brief.__file__).with_name("hook_lite.py").read_text()
+    imported = {a.name.split(".")[0] for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Import) for a in n.names}
+    imported |= {n.module.split(".")[0] for n in ast.walk(ast.parse(source)) if isinstance(n, ast.ImportFrom) and n.module}
+    assert imported <= set(__import__("sys").stdlib_module_names)
+    lite = _hook_lite()
+    calls = []
+    monkeypatch.setattr(lite, "_fallback", lambda db, harness, raw: calls.append((db, harness, raw)) or 0)
+    monkeypatch.setattr(lite.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setattr(lite.sys, "stdin", type("S", (), {"buffer": __import__("io").BytesIO(b'{"x": 1}')})())
+    assert lite.main(["--db", str(tmp_path / "m.lbdb"), "claude"]) == 0
+    assert calls == [(str(tmp_path / "m.lbdb"), "claude", b'{"x": 1}')]  # no registration: the full hook
+    identity = __import__("hashlib").sha256(str((tmp_path / "m.lbdb").resolve()).encode()).hexdigest()
+    (tmp_path / ".grag" / "run").mkdir(parents=True)
+    (tmp_path / ".grag" / "run" / f"{identity[:8]}.json").write_text(json.dumps({"host": "127.0.0.1", "port": 9}))
+    monkeypatch.setattr(lite.sys, "stdin", type("S", (), {"buffer": __import__("io").BytesIO(b"{}")})())
+    assert lite.main(["--db", str(tmp_path / "m.lbdb"), "claude"]) == 0 and len(calls) == 2  # owner gone: the full hook

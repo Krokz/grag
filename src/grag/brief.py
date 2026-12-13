@@ -533,27 +533,36 @@ def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0, owner_onl
                 return ""
             return json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": STARTING}})
         with GraphClient(config, timeout=timeout) as client:
-            if name == "SessionStart":
-                # A new, cleared or compacted context no longer holds earlier injections.
-                _session_state(str(event.get("session_id", ""))).unlink(missing_ok=True)
-                resync(client, event.get("cwd"))
-                text = session_brief(client)
-            else:
-                state = _session_state(str(event.get("session_id", "")))
-                try:
-                    seen = json.loads(state.read_text())
-                except (OSError, ValueError):
-                    seen = {}
-                text, shown = prompt_brief(client, str(event.get("prompt", "")), cwd=event.get("cwd"), seen=seen)
-                if shown:
-                    state.parent.mkdir(parents=True, exist_ok=True)
-                    seen.update(shown)
-                    state.write_text(json.dumps(seen))
-        if not text:
-            return ""
-        return json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}})
+            return claude_event(client, event)
     except Exception:  # noqa: BLE001 - a memory hook must never block the user's prompt
         return ""
+
+
+def claude_event(client: GraphClient, event: dict) -> str:
+    """The Claude Code hook output for one event, given an open client. Raises on errors;
+    callers fail open. The owner's /api/brief/hook/claude endpoint runs this in-process."""
+    name = event.get("hook_event_name")
+    if name == "SessionStart":
+        # A new, cleared or compacted context no longer holds earlier injections.
+        _session_state(str(event.get("session_id", ""))).unlink(missing_ok=True)
+        resync(client, event.get("cwd"))
+        text = session_brief(client)
+    elif name == "UserPromptSubmit":
+        state = _session_state(str(event.get("session_id", "")))
+        try:
+            seen = json.loads(state.read_text())
+        except (OSError, ValueError):
+            seen = {}
+        text, shown = prompt_brief(client, str(event.get("prompt", "")), cwd=event.get("cwd"), seen=seen)
+        if shown:
+            state.parent.mkdir(parents=True, exist_ok=True)
+            seen.update(shown)
+            state.write_text(json.dumps(seen))
+    else:
+        return ""
+    if not text:
+        return ""
+    return json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}})
 
 
 CURSOR_RULE = f"""---
