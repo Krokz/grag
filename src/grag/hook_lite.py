@@ -22,11 +22,14 @@ import sys
 from pathlib import Path
 
 TIMEOUT = 5.0
+# Run grag's CLI without the current directory on sys.path: hooks run in the
+# user's project, where a file such as json.py must not shadow an import.
+CLI_BOOTSTRAP = "import sys; sys.path[:] = [p for p in sys.path if p]; from grag.cli import main; sys.exit(main(sys.argv[1:]))"
 
 
 def _fallback(db: str, harness: str, raw: bytes) -> int:
     done = subprocess.run(  # noqa: S603 - this interpreter and grag's own CLI
-        [sys.executable, "-c", "import sys; from grag.cli import main; sys.exit(main(sys.argv[1:]))",
+        [sys.executable, "-c", CLI_BOOTSTRAP,
          "--db", db, "brief", "hook", harness], input=raw, stdout=subprocess.PIPE, check=False)
     sys.stdout.buffer.write(done.stdout)
     return 0
