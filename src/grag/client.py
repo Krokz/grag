@@ -174,6 +174,18 @@ class GraphClient:
             for node, item in zip(req.nodes, payload["nodes"], strict=True):
                 if node.evidence is not None:
                     item["evidence"] = node.evidence.model_dump(mode="json", exclude_unset=True)
+                # Older owners forbid unknown fields; omit the internal guard
+                # unless it is set, and then only send it to an owner that
+                # declares support.
+                if item.get("observed_revision") is None:
+                    item.pop("observed_revision", None)
+            if any(node.observed_revision is not None for node in req.nodes) and (
+                self.capabilities.get("observed_guard", 0) < 1
+            ):
+                raise ConfigurationError(
+                    "The running owner does not support retry-safe tracked overwrites.",
+                    hint="Restart that server with the updated grag installation, then retry. No write request was sent.",
+                )
         result = self._request(
             method,
             path,

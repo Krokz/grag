@@ -145,6 +145,24 @@ correction history and defaults to create-only: an existing ID needs its current
 `--expected-revision`. Plain `remember --id ...` retains its existing unguarded
 upsert behavior. Prefer a guard when other sessions may edit the same memory.
 
+History and conflict protection are separate. History keeps earlier values;
+a revision guard (`--expected-revision` or `--create-only`) refuses a write
+when someone else changed the record first. Choose per write:
+
+| Intent | Flags | History | Refuses if changed/existing |
+|---|---|---|---|
+| Create, never replace | `--create-only` | no (add `--track-history` for yes) | yes |
+| Edit what you read | `--expected-revision TOKEN` | yes with `--reason`/`--track-history` | yes |
+| Replace deliberately | `--overwrite` | no | no |
+| Replace, keep the old value | `--overwrite --reason TEXT` | yes | only edits made between its read and write |
+| Legacy `remember --id` | none | no | no; warns when it replaced an existing record |
+
+**Migration (unreleased):** a plain `remember --id` that replaces an existing
+record still succeeds and returns the same JSON, plus one entry in `warnings`.
+Scripts that replace on purpose should add `--overwrite`; scripts that only
+create should add `--create-only`. A future release may make the unguarded
+replacement require one of these.
+
 ### Recall it
 
 ```bash

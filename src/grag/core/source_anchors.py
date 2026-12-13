@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import time
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +24,6 @@ _ROOT_ANCESTORS = 3
 _TOKEN = re.compile(r"[^\s;,()\[\]{}<>\"'`]+")
 _LOCATION = re.compile(r"(?::\d+(?:[-\u2013]\d+)?)+$|#L\d+(?:-L?\d+)?$")  # hyphen or en dash ranges
 _EXTENSION = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
-_digests: dict[tuple[str, int, int], str] = {}
-_SETTLED_NS = 3_000_000_000  # see _digest
 
 
 def cited_paths(source: str) -> list[str]:
@@ -41,28 +38,27 @@ def cited_paths(source: str) -> list[str]:
     return found
 
 
-def _digest(path: Path) -> str | None:
+def _digest(path: Path, seen: dict[str, str | None] | None = None) -> str | None:
+    """SHA-256 of a cited file's current bytes, or None when missing or too large.
+
+    Content is always reread: size and mtime cannot prove a file is unchanged
+    (a same-size edit can keep or restore the mtime, and coarse clocks repeat it).
+    ``seen`` deduplicates within one request, so many records citing one file
+    hash it once; it must not outlive that request.
+    """
+    key = str(path)
+    if seen is not None and key in seen:
+        return seen[key]
+    digest: str | None = None
     try:
-        stat = path.stat()
+        if path.is_file() and path.stat().st_size <= MAX_FILE_BYTES:
+            data = path.read_bytes()
+            if len(data) <= MAX_FILE_BYTES:  # the file may grow between stat and read
+                digest = hashlib.sha256(data).hexdigest()
     except OSError:
-        return None
-    if not path.is_file() or stat.st_size > MAX_FILE_BYTES:
-        return None
-    key = (str(path), stat.st_mtime_ns, stat.st_size)
-    cached = _digests.get(key)
-    if cached is not None:
-        return cached
-    try:
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError:
-        return None
-    # A recently modified file can change again without its mtime moving: Windows
-    # advances it about every 15 ms, some filesystems every 1-2 s. Cache only
-    # digests of files that have been quiet for longer than that.
-    if time.time_ns() - stat.st_mtime_ns >= _SETTLED_NS:
-        if len(_digests) >= 4096:
-            _digests.clear()
-        _digests[key] = digest
+        digest = None
+    if seen is not None:
+        seen[key] = digest
     return digest
 
 
@@ -82,11 +78,12 @@ def anchor_sources(source: str | None, roots: list[str]) -> str | None:
     if not source:
         return None
     bases = search_roots(roots)
+    seen: dict[str, str | None] = {}
     anchors: list[list[str]] = []
     for token in cited_paths(source):
         cited = Path(token)
         for path in [cited] if cited.is_absolute() else [base / token for base in bases]:
-            digest = _digest(path)
+            digest = _digest(path, seen)
             if digest:
                 anchors.append([token, str(path.resolve()), digest])
                 break
@@ -111,8 +108,11 @@ def claim_changed(previous: dict | None, current: dict) -> bool:
     return json.dumps(claim(previous), sort_keys=True, default=str) != json.dumps(claim(current), sort_keys=True, default=str)
 
 
-def changed_sources(encoded: Any) -> list[str]:
-    """Cited tokens whose file content differs from its anchor, or is missing."""
+def changed_sources(encoded: Any, seen: dict[str, str | None] | None = None) -> list[str]:
+    """Cited tokens whose file content differs from its anchor, or is missing.
+
+    Pass one ``seen`` dict per request to hash each distinct file once.
+    """
     try:
         anchors = json.loads(encoded) if isinstance(encoded, str) else []
     except ValueError:
@@ -122,7 +122,7 @@ def changed_sources(encoded: Any) -> list[str]:
         if not (isinstance(item, list) and len(item) == 3 and all(isinstance(v, str) for v in item)):
             continue
         token, path, recorded = item
-        current = _digest(Path(path))
+        current = _digest(Path(path), seen)
         if current is None:
             changed.append(f"{token} (missing)")
         elif current != recorded:

@@ -93,6 +93,10 @@ class GragConfig(BaseModel):
     max_query_limit: int = 1000
     max_hops: int = 3
     default_token_budget: int = 2000
+    # How token_budget and *_token_estimate count text: "bytes" (UTF-8 bytes/4,
+    # the documented default) or "hex" (also charges hex hashes and repository
+    # keys at their tokenizer rate). Opt-in: "hex" packs less per budget.
+    token_estimator: Literal["bytes", "hex"] = "bytes"  # noqa: S105 — a counting method, not a secret
     # Cooperative native execution limit; 0 disables it. Transaction completion
     # is allowed to finish independently so an interrupt cannot mask a commit.
     statement_timeout_ms: int = Field(default=30_000, ge=0, le=2_147_483_647, strict=True)
@@ -182,6 +186,10 @@ class GragConfig(BaseModel):
             cfg.vector_codec = codec  # type: ignore[assignment]
         if budget := os.environ.get("GRAG_TOKEN_BUDGET"):
             cfg.default_token_budget = int(budget)
+        if estimator := os.environ.get("GRAG_TOKEN_ESTIMATOR"):
+            if estimator not in ("bytes", "hex"):
+                raise ValueError("GRAG_TOKEN_ESTIMATOR must be 'bytes' or 'hex'")
+            cfg.token_estimator = estimator  # type: ignore[assignment]
         if cap := os.environ.get("GRAG_SEARCH_LABEL_CAP"):
             cfg.search_label_cap = int(cap)
         if token := os.environ.get("GRAG_API_TOKEN"):

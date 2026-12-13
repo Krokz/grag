@@ -12,7 +12,7 @@ from typing import Literal, TypeVar
 
 from grag.core.errors import ConfigurationError, NotFoundError, SchemaError
 from grag.core.limits import MAX_TOKEN_BUDGET, charge, check_size
-from grag.core.serialize import estimate_tokens, pack_context
+from grag.core.serialize import current_token_estimator, estimate_tokens, pack_context
 from grag.core.types import (
     MIN_RETRIEVAL_BUDGET,
     PROVENANCE_SOURCE,
@@ -78,16 +78,18 @@ def _with_source_changes(subgraph: Subgraph) -> Subgraph:
     Apply after _with_revisions: the derived qualifier is never part of the guard
     token. Only files named in the record's source are checked, so an absent
     qualifier never proves the claim is current. The stored anchors are dropped.
+    Cited files are rehashed on every read, once per distinct path per call.
     """
     from grag.core.source_anchors import ANCHOR_PROP, CHANGED_PROP, changed_sources
 
+    seen: dict[str, str | None] = {}
     nodes = []
     for node in subgraph.nodes:
         if ANCHOR_PROP not in node.properties:
             nodes.append(node)
             continue
         props = {k: v for k, v in node.properties.items() if k != ANCHOR_PROP}
-        if changed := changed_sources(node.properties[ANCHOR_PROP]):
+        if changed := changed_sources(node.properties[ANCHOR_PROP], seen):
             props[CHANGED_PROP] = changed
         nodes.append(node.model_copy(update={"properties": props}))
     return Subgraph(nodes=nodes, edges=subgraph.edges)
@@ -104,6 +106,44 @@ def _terms(text: str) -> set[str]:
     return set(tokens) - _QUERY_FILLER
 
 
+# At most this many directly connected neighbors get a compact citation before
+# seed prose is filled; each must add query terms the seeds do not already cover.
+RESERVE_LIMIT = 3
+MIN_RESERVE_GAIN = 0.5
+
+
+def _evidence_terms(node: NodeRecord, cache: dict[str, set[str]] | None = None) -> set[str]:
+    """Query-comparable terms of a node's own text; ``cache`` avoids charging twice."""
+    if cache is not None and node.id in cache:
+        return cache[node.id]
+    terms = _terms("\n".join(v for k, v in node.properties.items()
+                            if not k.startswith("_") and k not in {"id", "path", "meta"}
+                            and k not in VECTOR_PROPS and isinstance(v, str)))
+    if cache is not None:
+        cache[node.id] = terms
+    return terms
+
+
+def _overlap(query_terms: set[str], terms: set[str]) -> int:
+    """Query terms matched exactly or by a shared prefix of at least four characters
+    (repo/repositories, retire/retired): identifiers abbreviate prose words."""
+    count = 0
+    prefixes: set[str] | None = None
+    for q in query_terms:
+        if q in terms:
+            count += 1
+        elif len(q) >= 4:
+            # A term that is a prefix of q, or q a prefix of a term.
+            if any(q[:k] in terms for k in range(4, len(q))):
+                count += 1
+                continue
+            if prefixes is None:
+                prefixes = {t[:k] for t in terms if len(t) > 4 for k in range(4, len(t))}
+            if q in prefixes:
+                count += 1
+    return count
+
+
 def _sentences(text: str):
     start = 0
     for match in _SENTENCE_END.finditer(text):
@@ -113,7 +153,8 @@ def _sentences(text: str):
         yield start, len(text)
 
 
-def _order_expansion(subgraph: Subgraph, seeds: list[ScoredNode], query: str) -> Subgraph:
+def _order_expansion(subgraph: Subgraph, seeds: list[ScoredNode], query: str,
+                     cache: dict[str, set[str]] | None = None) -> Subgraph:
     """Keep seeds fixed; prioritize nearby evidence and connecting neighbors.
 
     This orders the already retrieved graph, not the search shortlist. Zero
@@ -137,13 +178,19 @@ def _order_expansion(subgraph: Subgraph, seeds: list[ScoredNode], query: str) ->
                 queue.append(neighbor)
     terms = _terms(query)
 
+    def bridges(node: NodeRecord) -> bool:
+        # Joins two seeds that share no direct edge. A helper that a seed module
+        # contains and a seed function in it calls touches two seeds without
+        # connecting anything new.
+        linked = sorted(adjacent.get(node.id, set()) & seed_ids)
+        return any(b not in adjacent.get(a, set()) for i, a in enumerate(linked) for b in linked[i + 1:])
+
     def priority(node: NodeRecord):
-        evidence = "\n".join(v for k, v in node.properties.items()
-                             if not k.startswith("_") and k not in {"id", "path", "meta"}
-                             and k not in VECTOR_PROPS and isinstance(v, str))
+        # Nearer first, then true bridges, then the node's own match with the
+        # query (prefix-tolerant: identifiers abbreviate prose words).
         connects = len(adjacent.get(node.id, set()) & seed_ids)
-        return (-int(connects >= 2), distance.get(node.id, len(subgraph.nodes)),
-                -len(terms & _terms(evidence)), node.id)
+        return (distance.get(node.id, len(subgraph.nodes)), -int(bridges(node)),
+                -_overlap(terms, _evidence_terms(node, cache)), -int(connects >= 2), node.id)
 
     nodes = sorted(subgraph.nodes, key=priority)
     order = {n.id: i for i, n in enumerate([*(s.node for s in seeds), *(n for n in nodes if n.id not in seed_ids)])}
@@ -151,6 +198,39 @@ def _order_expansion(subgraph: Subgraph, seeds: list[ScoredNode], query: str) ->
         max(order.get(e.source, len(order)), order.get(e.target, len(order))), e.id,
     ))
     return Subgraph(nodes=nodes, edges=edges)
+
+
+def _reserved_neighbors(subgraph: Subgraph, seeds: list[ScoredNode], query: str, limit: int,
+                        cache: dict[str, set[str]] | None = None) -> list[str]:
+    """Direct non-seed neighbors whose own text matches the query, best first."""
+    if limit <= 0 or not query.strip() or not seeds:
+        return []
+    seed_ids = {s.node.id for s in seeds}
+    links: dict[str, set[str]] = {}
+    for edge in subgraph.edges:
+        if edge.source in seed_ids and edge.target not in seed_ids:
+            links.setdefault(edge.target, set()).add(edge.source)
+        elif edge.target in seed_ids and edge.source not in seed_ids:
+            links.setdefault(edge.source, set()).add(edge.target)
+    terms = _terms(query)
+    # A query term the seeds already cover says little about a neighbor; one
+    # they miss is what the neighbor can add.
+    seed_terms = [_evidence_terms(s.node, cache) for s in seeds]
+    weight = {q: 1.0 / (1 + sum(_overlap({q}, st) for st in seed_terms)) for q in terms}
+    scored = []
+    for node in subgraph.nodes:
+        if node.id not in links or node.label == "Module":
+            continue  # a file citation adds no location beyond its symbols' sources
+        own = _evidence_terms(node, cache)
+        gain = sum(w for q, w in weight.items() if _overlap({q}, own))
+        if gain < MIN_RESERVE_GAIN:
+            continue
+        # Prefer a symbol whose own name is mostly about the query.
+        name = node.properties.get("name") or node.properties.get("title") or ""
+        name_terms = _terms(name) if isinstance(name, str) else set()
+        focus = sum(1 for t in name_terms if _overlap({t}, terms)) / len(name_terms) if name_terms else 0.0
+        scored.append((-(gain + 0.5 * focus), -len(links[node.id]), node.id))
+    return [nid for *_, nid in sorted(scored)[:limit]]
 
 
 def _text_excerpts(subgraph: Subgraph, query: str) -> list[TextExcerpt]:
@@ -230,6 +310,9 @@ def mcp_retrieval_text(resp: SearchResponse | ContextResponse) -> str:
             "expansion_limited",
         )
     }
+    if resp.token_estimator != "bytes":  # noqa: S105 — counting method
+        # Opt-in estimator: say how the estimates above were counted.
+        payload["token_estimator"] = resp.token_estimator
     if isinstance(resp, ContextResponse):
         # Requested-ID reads use this to distinguish filtered/missing records
         # from included evidence, including history and paged text. Search
@@ -279,6 +362,7 @@ def mcp_retrieval_text(resp: SearchResponse | ContextResponse) -> str:
 
 def measure_response(resp: Response, surface: Surface = "rest") -> Response:
     # The estimate counts its own digits; converge before testing the budget.
+    resp.token_estimator = current_token_estimator()
     resp.response_token_estimate = 0
     while True:
         measured = estimate_tokens(mcp_retrieval_text(resp))
@@ -327,7 +411,8 @@ def pack_search_response(
 ) -> SearchResponse:
     if evidence_policy == "all":
         subgraph = _qualify(subgraph)
-    subgraph = _order_expansion(subgraph, seeds, query)
+    evidence_cache: dict[str, set[str]] = {}
+    subgraph = _order_expansion(subgraph, seeds, query, evidence_cache)
 
     def response(
         packed: PackedContext, hits: dict[str, int], omitted: int,
@@ -388,6 +473,7 @@ def pack_search_response(
         [s.node.id for s in seeds],
         measure=lambda p: response(p, {}, floor_omitted, (), len(requested_unknown)).response_token_estimate,
         excerpts=_text_excerpts(subgraph, query),
+        reserve=_reserved_neighbors(subgraph, seeds, query, RESERVE_LIMIT, evidence_cache),
     )
     return attach_metadata(packed)
 

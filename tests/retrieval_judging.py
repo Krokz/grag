@@ -38,6 +38,7 @@ from grag.core.types import (
 )
 from grag.retrieval import search
 from grag.retrieval.packing import mcp_retrieval_text
+from grag.retrieval.trace import explain, retrieval_trace
 from grag.retrieval.vectors import (
     embed_pending_nodes,
     get_embedder,
@@ -50,6 +51,10 @@ from retrieval_variants import VARIANTS, ranking_variant
 
 JUDGMENTS = Path(__file__).parent / "fixtures" / "retrieval_judgments.json"
 BASELINE = Path(__file__).parent / "fixtures" / "retrieval_baseline.json"
+# MCP packs only the text an agent receives, so its delivered citations differ
+# from REST; it has its own per-case gate, including before-packing recall.
+MCP_BASELINE = Path(__file__).parent / "fixtures" / "retrieval_mcp_baseline.json"
+BASELINES = {"rest": BASELINE, "mcp": MCP_BASELINE}
 SOURCE_PREFIX = "fixture://grag/"
 
 
@@ -291,6 +296,7 @@ def evaluate(corpus: Path, directory: Path, *, budgets=(2000, 4000), hops=(0, 1)
                             patch.object(search, "_diversify", wraps=search._diversify) as diversity,
                             patch.object(search, "pack_search_response", wraps=search.pack_search_response) as packing,
                             patch.object(search, "_fts_seeds", return_value=[]) if vector_only else nullcontext(),
+                            retrieval_trace() as traces,
                         ):
                             response = service.search_knowledge(SearchRequest(query=case["query"], top_k=8, hops=hop, token_budget=budget), surface=surface)
                         if embeddings:
@@ -299,6 +305,41 @@ def evaluate(corpus: Path, directory: Path, *, budgets=(2000, 4000), hops=(0, 1)
                         # With embeddings this is the fused, not lexical, rank.
                         ranked = diversity.call_args.args[0]
                         selected = search._diversify(ranked, 8, service.config.search_label_cap)
+                        seen_nodes = {s.node.id: s.node for s in [*candidates, *ranked]}
+                        seen_nodes.update({n.id: n for n in packing.call_args.args[0].nodes})
+                        trace = traces[0] if traces else None
+
+                        def judged(gold, nodes=seen_nodes):
+                            return lambda node_id: node_id in nodes and any(matches(nodes[node_id], t, corpus) for t in gold)
+
+                        def reachable(gold, hop=hop, ranked=ranked, selected=selected, service=service):
+                            """The best-ranked retrieved but unselected candidate (of the first 64)
+                            within `hop` of a gold node, with the edge on a one-hop path; None
+                            when there is none. Separates seed selection from a missing candidate."""
+                            def check():
+                                chosen = {x.node.id for x in selected}
+                                unselected = [x for x in ranked if x.node.id not in chosen][:64]
+                                if not hop or not unselected:
+                                    return None
+                                pk = search.pk_map_with_fallback(service.engine)
+                                expanded, _ = search._expand_neighborhood(
+                                    service.engine, search._seed_refs(unselected, pk), hop, pk)
+                                hits = {n.id for n in expanded.nodes if any(matches(n, t, corpus) for t in gold)}
+                                if not hits:
+                                    return None
+                                rank = {x.node.id: i for i, x in enumerate(ranked, start=1)}
+                                paths = [(rank[e.source if e.target in hits else e.target], e.source, e.type, e.target)
+                                         for e in expanded.edges
+                                         if (e.target in hits and e.source in rank and e.source not in chosen)
+                                         or (e.source in hits and e.target in rank and e.target not in chosen)]
+                                if not paths:
+                                    return {"targets": sorted(hits)[:4]}
+                                r, source, kind, target = min(paths)
+                                return {"rank": r, "edge": [source, kind, target]}
+                            return check
+
+                        def diagnosis(gold, trace=trace):
+                            return explain(trace, judged(gold), top_k=8, reachable=reachable(gold))
                         row = {"case": case["id"], "topic": case["topic"], "query": case["query"], "scope": scope,
                                "category": case["category"], "batch": case["batch"],
                                "budget": budget, "hops": hop, "answerable": bool(targets),
@@ -311,6 +352,12 @@ def evaluate(corpus: Path, directory: Path, *, budgets=(2000, 4000), hops=(0, 1)
                                "lexical_pool_sha256": hashlib.sha256(json.dumps(sorted(s.node.id for s in candidates)).encode()).hexdigest(),
                                "candidates": len(candidates), "truncated": response.truncated,
                                "response_token_estimate": response.response_token_estimate,
+                               # First stage that lost every target (diagnostic; not gated).
+                               "diagnosis": diagnosis(targets)["stage"] if targets else None,
+                               "diagnosis_detail": diagnosis(targets) if targets else None,
+                               "code_diagnosis": diagnosis(fixed_code_gold[case["topic"]])["stage"] if targets else None,
+                               "code_diagnosis_detail": diagnosis(fixed_code_gold[case["topic"]]) if targets else None,
+                               "latency_ms": trace["latency_ms"] if trace else None,
                                "response": mcp_retrieval_text(response)}
                         report["results"].append(row)
             service.close()
@@ -342,8 +389,12 @@ def compact_baseline(report):
     keys = ("scope", "case", "category", "batch", "hops", "budget", "candidate_hit", "top1_useful", "packed_navigation_hit", "selected_first_useful")
     return {**{k: report[k] for k in ("corpus_commit", "corpus_sha256", "judgments_sha256", "source_policy", "variant", "embeddings", "runtime", "summary")},
             **({"code_gold_sha256": report["code_gold_sha256"], "code_summary": report["code_summary"]} if "code_gold_sha256" in report else {}),
+            **({"surface": report["surface"]} if report.get("surface", "rest") != "rest" else {}),
             "results": [{**{k: r[k] for k in keys}, "has_hits": bool(r["returned_seeds"]),
-                         **({"code_navigation": {k: r["code_navigation"][k] for k in keys[6:]}} if "code_navigation" in r else {})}
+                         **({"code_navigation": {**{k: r["code_navigation"][k] for k in keys[6:]},
+                                                 **({"prepack_hit": bool(r["code_navigation"]["prepack_relevant_ids"])}
+                                                    if report.get("surface", "rest") != "rest" else {})}}
+                            if "code_navigation" in r else {})}
                         for r in report["results"]]}
 
 
@@ -353,6 +404,8 @@ def regressions(report, baseline):
             raise ValueError(f"Incomparable baseline: {key}")
     if "code_gold_sha256" in baseline and report.get("code_gold_sha256") != baseline["code_gold_sha256"]:
         raise ValueError("Incomparable baseline: code_gold_sha256")
+    if report.get("surface", "rest") != baseline.get("surface", "rest"):
+        raise ValueError("Incomparable baseline: surface")
     def key(row):
         return row["scope"], row["case"], row["hops"], row["budget"]
     current = {key(r): r for r in compact_baseline(report)["results"]}
@@ -368,7 +421,9 @@ def regressions(report, baseline):
             current_scores = after if gold == "mixed" else after.get(gold)
             if current_scores is None:
                 raise ValueError("Incomparable baseline: missing code_navigation metrics")
-            for metric in ("candidate_hit", "top1_useful", "packed_navigation_hit"):
+            for metric in ("candidate_hit", "top1_useful", "packed_navigation_hit", "prepack_hit"):
+                if metric not in previous:
+                    continue  # before-packing recall is tracked only where recorded
                 if previous[metric] and not current_scores[metric]:
                     failures.append({"case": key(before), "gold": gold, "metric": metric, "before": previous[metric], "after": current_scores[metric]})
             old_rank, new_rank = previous["selected_first_useful"], current_scores["selected_first_useful"]
@@ -386,7 +441,7 @@ if __name__ == "__main__":
     parser.add_argument("--embeddings", action="store_true", help="Use cached BGE-small offline; no downloads")
     parser.add_argument("--vector-only", action="store_true", help="With --embeddings, omit FTS to diagnose vector recall")
     parser.add_argument("--surface", choices=("rest", "mcp"), default="rest",
-                        help="Transport the response is packed for; the baseline gate uses the default rest contract")
+                        help="Transport the response is packed for; each surface has its own per-case baseline")
     parser.add_argument("--judgments", type=Path, default=JUDGMENTS,
                         help="Judgments manifest; the baseline gate uses the default pinned set")
     parser.add_argument("--write-baseline", type=Path, help="Explicitly write a reviewed per-case baseline")
@@ -406,6 +461,6 @@ if __name__ == "__main__":
     if args.write_baseline:
         args.write_baseline.write_text(json.dumps(compact_baseline(result), indent=2) + "\n", encoding="utf-8")
     if args.check_baseline:
-        failures = regressions(result, json.loads(BASELINE.read_text(encoding="utf-8")))
+        failures = regressions(result, json.loads(BASELINES[args.surface].read_text(encoding="utf-8")))
         if failures:
             raise SystemExit(json.dumps(failures, indent=2))

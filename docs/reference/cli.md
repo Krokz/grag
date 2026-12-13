@@ -29,6 +29,8 @@ These commands use the same database resolution and owner routing as ingestion:
 | `remember --label NAME` / `--source SOURCE` | `Memory` / `grag remember` | Selects the table and provenance. |
 | `remember --expected-revision TOKEN` | unset | Guards an edit against the revision returned by an earlier read. |
 | `remember --track-history` / `--reason TEXT` | off / unset | Since 0.10.0: either enables correction history; create-only without an explicit revision guard. |
+| `remember --create-only` | off | Refuses an existing ID with a conflict; no history unless `--track-history`. |
+| `remember --overwrite` | off | Confirms a deliberate replacement (silences the replacement warning). With `--track-history`/`--reason`, guards against the revision read just before writing so the old value enters history. That read is a per-attempt concurrency check, not part of retry identity: rerunning the exact command with the same `--operation-id` replays the original receipt. |
 | `remember/retire --operation-id ID` | unset | Since 0.10.0: durable receipt for an exact retry; `remember` requires `--id`. Replay revisions describe the original commit. |
 | `inspect Label:key` | — | Since 0.10.0: reads current content and revision, including excluded evidence. Ordinary query limits apply; no context token budget. |
 | `retire Label:key --expected-revision TOKEN` | required existing token | Since 0.10.0: retracts from current retrieval while preserving content, links and history; clears a supersession pointer. `--reason` records why; optional `--source` replaces provenance. |
@@ -45,6 +47,24 @@ These commands use the same database resolution and owner routing as ingestion:
 
 See the [everyday memory walkthrough](../guides/memory.md#cli-shortcuts) for guarded
 corrections, retry semantics and the difference between retraction and deletion.
+
+### Retries across an upgrade
+
+A receipt written by this version starts with flags naming the encodings it
+keeps distinct (`g:` for observed guards) and replays only for the identical
+request. A receipt from an earlier version replays for the same
+command after an upgrade only when the stored receipt and history prove both
+encodings wrote the same values; otherwise the retry is refused with
+`operation_id_conflict`, nothing is written, and the stored receipt is never
+changed. To reconcile a refusal, check whether the earlier write landed with
+`grag inspect Label:key --history`, then use a new `--operation-id` for any
+further change.
+
+| Earlier receipt (unprefixed) | Retried by this version | Result |
+| --- | --- | --- |
+| Any request this version encodes identically (main, PR 20, PR 19 with explicit `--source`) | same command | replays |
+| PR 20 `remember --overwrite --track-history` (observed revision sent as `expected_revision`) | same command | replays when history holds the entry before the receipt's revision, or the receipt says the write created the record; refused if that entry is missing |
+| Explicit `--expected-revision` with a different value, or any changed text, key, label, reason, source or mode | — | refused |
 
 
 ## Select a database
