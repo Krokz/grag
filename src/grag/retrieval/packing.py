@@ -356,28 +356,42 @@ def mcp_retrieval_text(resp: SearchResponse | ContextResponse) -> str:
             payload["index"] = resp.index_status
     elif resp.text_page is not None:
         payload["text_page"] = resp.text_page.model_dump()
+    if resp.id_aliases:
+        # Experimental compact IDs: the context was rendered with them (core.compact_ids);
+        # format the footer's ID fields the same way and add the mapping, which the
+        # budget measures with the rest of the reply.
+        _compact_footer(resp, payload)
     footer = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     context = resp.context
-    if resp.id_aliases:
-        # Experimental compact IDs: every full repository key in the context
-        # and footer becomes its alias; the dictionary maps back and is
-        # measured with the rest of the reply.
-        from grag.retrieval.compact_ids import compact
-
-        context, used_context = compact(context, resp.id_aliases)
-        footer, used_footer = compact(footer, resp.id_aliases)
-        used = {**used_context, **used_footer}
-        if used:
-            ids = json.dumps(dict(sorted(used.items())), ensure_ascii=False, separators=(",", ":"))
-            footer = f'{footer[:-1]},"ids":{ids}}}'
     return f"{context}\n\n---\n{footer}" if context else footer
+
+
+def _compact_footer(resp: SearchResponse | ContextResponse, payload: dict) -> None:
+    from grag.core.compact_ids import FOOTER_KEY, display, repo_of
+
+    mapping = resp.id_aliases
+    shown = [*resp.included_node_ids, *(e.node_id for e in resp.text_excerpts)]
+    shown += [x for e in resp.subgraph.edges for x in (e.source, e.target)]
+    if "included_node_ids" in payload:
+        payload["included_node_ids"] = [display(i, mapping) for i in payload["included_node_ids"]]
+    for excerpt in payload.get("text_excerpts", []):
+        excerpt["node_id"] = display(excerpt["node_id"], mapping)
+    for seed in payload.get("seeds", []):
+        shown.append(seed["id"])
+        seed["id"] = display(seed["id"], mapping)
+    if isinstance(payload.get("text_page"), dict):
+        shown.append(payload["text_page"]["node_id"])
+        payload["text_page"]["node_id"] = display(payload["text_page"]["node_id"], mapping)
+    used = {mapping[r]: r for r in (repo_of(i) for i in shown) if r in mapping}
+    if used:
+        payload[FOOTER_KEY] = dict(sorted(used.items()))
 
 
 def measure_response(resp: Response, surface: Surface = "rest") -> Response:
     # The estimate counts its own digits; converge before testing the budget.
     resp.token_estimator = current_token_estimator()
     if surface == "mcp":
-        from grag.retrieval.compact_ids import current
+        from grag.core.compact_ids import current
 
         resp.id_aliases = current()
     resp.response_token_estimate = 0

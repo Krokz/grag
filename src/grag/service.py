@@ -512,7 +512,7 @@ class GragService:
             return get_context(self.engine, self.config, req, freshness=freshness, surface=surface)
 
     def _compact_ids(self, surface: str) -> AbstractContextManager[None]:
-        from grag.retrieval.compact_ids import active, aliases, repo_keys
+        from grag.core.compact_ids import active, aliases, repo_keys
 
         if surface != "mcp" or not self.config.mcp_compact_ids:
             return nullcontext()
@@ -521,7 +521,7 @@ class GragService:
     @_operation
     def compact_repo_keys(self) -> list[str]:
         """Repository keys an MCP alias may expand to; empty when compact IDs are off."""
-        from grag.retrieval.compact_ids import repo_keys
+        from grag.core.compact_ids import repo_keys
 
         return repo_keys(self.engine) if self.config.mcp_compact_ids else []
 

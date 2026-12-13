@@ -336,17 +336,19 @@ def define_schema(
 
 
 def _canonical_edges(service: GragService, edges: Sequence[UpsertEdge | dict]) -> list[UpsertEdge]:
-    """Validate edges; with compact IDs on, expand repository-key aliases in
-    endpoint keys first, so stored edges and retry digests stay canonical."""
+    """Validate edges; with compact IDs on, expand an alias only in the repository
+    slot of an endpoint whose label is a code label (each endpoint on its own), so
+    stored edges and retry digests stay canonical and other keys stay literal."""
     parsed = [UpsertEdge.model_validate(e) for e in edges]
-    if not parsed or not (keys := service.compact_repo_keys()):
+    if not parsed or not service.config.mcp_compact_ids:
         return parsed
-    from grag.retrieval.compact_ids import expand
+    from grag.core.compact_ids import resolve_key
 
+    keys = service.compact_repo_keys()
     return [
         e.model_copy(update={
-            "from_key": expand(e.from_key, keys) if isinstance(e.from_key, str) else e.from_key,
-            "to_key": expand(e.to_key, keys) if isinstance(e.to_key, str) else e.to_key,
+            "from_key": resolve_key(e.from_label, e.from_key, keys),
+            "to_key": resolve_key(e.to_label, e.to_key, keys),
         })
         for e in parsed
     ]
@@ -488,10 +490,11 @@ def get_context(
     a record. _source_changed lists cited files changed since a tracked record was saved. Page mode (text_property) does not project _revision; read without it first.
     Budgets are UTF-8/4 estimates (256..32768) bounding this text reply; use Cypher for exact structured projections.
     """
-    if keys := service.compact_repo_keys():
-        from grag.retrieval.compact_ids import expand_node_id
+    if service.config.mcp_compact_ids:
+        from grag.core.compact_ids import resolve_node_id
 
-        node_ids = [expand_node_id(i, keys) for i in node_ids]
+        keys = service.compact_repo_keys()
+        node_ids = [resolve_node_id(i, keys) for i in node_ids]
     resp = service.get_context(
         ContextRequest(
             node_ids=node_ids, hops=hops, token_budget=token_budget,
