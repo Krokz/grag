@@ -15,7 +15,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Concatenate, Literal, ParamSpec, TypeVar
 
@@ -503,11 +503,12 @@ class GragService:
             raise _not_implemented("grag.retrieval.search") from None
         req.hops = max(0, min(req.hops, self.config.max_hops))
         freshness = self.read_freshness(req)
-        return search_knowledge(
-            self.engine, self.config, req, freshness=freshness,
-            index_status="refreshing" if freshness.status == "refreshing" else None,
-            surface=surface,
-        )
+        with self._compact_ids(surface):
+            return search_knowledge(
+                self.engine, self.config, req, freshness=freshness,
+                index_status="refreshing" if freshness.status == "refreshing" else None,
+                surface=surface,
+            )
 
     @_operation
     def get_context(self, req: ContextRequest, *, surface: Literal["rest", "mcp"] = "rest") -> ContextResponse:
@@ -517,7 +518,22 @@ class GragService:
             raise _not_implemented("grag.retrieval.context") from None
         req.hops = max(0, min(req.hops, self.config.max_hops))
         freshness = self.read_freshness(req)
-        return get_context(self.engine, self.config, req, freshness=freshness, surface=surface)
+        with self._compact_ids(surface):
+            return get_context(self.engine, self.config, req, freshness=freshness, surface=surface)
+
+    def _compact_ids(self, surface: str) -> AbstractContextManager[None]:
+        from grag.retrieval.compact_ids import active, aliases, repo_keys
+
+        if surface != "mcp" or not self.config.mcp_compact_ids:
+            return nullcontext()
+        return active(aliases(repo_keys(self.engine)))
+
+    @_operation
+    def compact_repo_keys(self) -> list[str]:
+        """Repository keys an MCP alias may expand to; empty when compact IDs are off."""
+        from grag.retrieval.compact_ids import repo_keys
+
+        return repo_keys(self.engine) if self.config.mcp_compact_ids else []
 
     # -- ingestion --------------------------------------------------------------------
 

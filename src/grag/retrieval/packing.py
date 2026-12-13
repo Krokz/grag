@@ -357,12 +357,29 @@ def mcp_retrieval_text(resp: SearchResponse | ContextResponse) -> str:
     elif resp.text_page is not None:
         payload["text_page"] = resp.text_page.model_dump()
     footer = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return f"{resp.context}\n\n---\n{footer}" if resp.context else footer
+    context = resp.context
+    if resp.id_aliases:
+        # Experimental compact IDs: every full repository key in the context
+        # and footer becomes its alias; the dictionary maps back and is
+        # measured with the rest of the reply.
+        from grag.retrieval.compact_ids import compact
+
+        context, used_context = compact(context, resp.id_aliases)
+        footer, used_footer = compact(footer, resp.id_aliases)
+        used = {**used_context, **used_footer}
+        if used:
+            ids = json.dumps(dict(sorted(used.items())), ensure_ascii=False, separators=(",", ":"))
+            footer = f'{footer[:-1]},"ids":{ids}}}'
+    return f"{context}\n\n---\n{footer}" if context else footer
 
 
 def measure_response(resp: Response, surface: Surface = "rest") -> Response:
     # The estimate counts its own digits; converge before testing the budget.
     resp.token_estimator = current_token_estimator()
+    if surface == "mcp":
+        from grag.retrieval.compact_ids import current
+
+        resp.id_aliases = current()
     resp.response_token_estimate = 0
     while True:
         measured = estimate_tokens(mcp_retrieval_text(resp))
