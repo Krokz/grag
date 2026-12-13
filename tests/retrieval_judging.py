@@ -38,7 +38,7 @@ from grag.core.types import (
 )
 from grag.retrieval import search
 from grag.retrieval.packing import mcp_retrieval_text
-from grag.retrieval.trace import diagnose, retrieval_trace
+from grag.retrieval.trace import explain, retrieval_trace
 from grag.retrieval.vectors import (
     embed_pending_nodes,
     get_embedder,
@@ -311,6 +311,23 @@ def evaluate(corpus: Path, directory: Path, *, budgets=(2000, 4000), hops=(0, 1)
 
                         def judged(gold, nodes=seen_nodes):
                             return lambda node_id: node_id in nodes and any(matches(nodes[node_id], t, corpus) for t in gold)
+
+                        def reachable(gold, hop=hop, ranked=ranked, selected=selected, service=service):
+                            """Is a gold node within `hop` of a retrieved but unselected candidate
+                            (the first 64)? Separates seed selection from a missing candidate."""
+                            def check():
+                                chosen = {x.node.id for x in selected}
+                                unselected = [x for x in ranked if x.node.id not in chosen][:64]
+                                if not hop or not unselected:
+                                    return False
+                                pk = search.pk_map_with_fallback(service.engine)
+                                expanded, _ = search._expand_neighborhood(
+                                    service.engine, search._seed_refs(unselected, pk), hop, pk)
+                                return any(matches(n, t, corpus) for n in expanded.nodes for t in gold)
+                            return check
+
+                        def diagnosis(gold, trace=trace):
+                            return explain(trace, judged(gold), top_k=8, reachable=reachable(gold))
                         row = {"case": case["id"], "topic": case["topic"], "query": case["query"], "scope": scope,
                                "category": case["category"], "batch": case["batch"],
                                "budget": budget, "hops": hop, "answerable": bool(targets),
@@ -324,8 +341,10 @@ def evaluate(corpus: Path, directory: Path, *, budgets=(2000, 4000), hops=(0, 1)
                                "candidates": len(candidates), "truncated": response.truncated,
                                "response_token_estimate": response.response_token_estimate,
                                # First stage that lost every target (diagnostic; not gated).
-                               "diagnosis": diagnose(trace, judged(targets)) if targets else None,
-                               "code_diagnosis": diagnose(trace, judged(fixed_code_gold[case["topic"]])) if targets else None,
+                               "diagnosis": diagnosis(targets)["stage"] if targets else None,
+                               "diagnosis_detail": diagnosis(targets) if targets else None,
+                               "code_diagnosis": diagnosis(fixed_code_gold[case["topic"]])["stage"] if targets else None,
+                               "code_diagnosis_detail": diagnosis(fixed_code_gold[case["topic"]]) if targets else None,
                                "latency_ms": trace["latency_ms"] if trace else None,
                                "response": mcp_retrieval_text(response)}
                         report["results"].append(row)

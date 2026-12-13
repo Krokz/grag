@@ -5,7 +5,8 @@
 Reports gained, lost and unchanged cases per metric, plus the first failing
 stage of each changed case when both reports carry diagnoses. Refuses reports
 built from different corpora, judgments, code gold, surfaces or case matrices.
-Exit status 1 means at least one metric was lost.
+Exit status 1 means at least one metric was lost; 2 means a metric is present in
+one input only (listed, never counted as a gain or loss) unless --allow-absent.
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ def diff(before: dict, after: dict) -> dict:
     old, new = _cases(before), _cases(after)
     if old.keys() != new.keys():
         raise ValueError("Incomparable reports: case matrices differ")
-    changes, unchanged = [], 0
+    changes, unchanged, absent = [], 0, []
     for key in sorted(old):
         a, b = old[key], new[key]
         if a["query"] != b["query"]:
@@ -58,6 +59,9 @@ def diff(before: dict, after: dict) -> dict:
         for gold, x, y in (("mixed", a, b), ("code", a.get("code_navigation", {}), b.get("code_navigation", {}))):
             for metric in (*METRICS, "prepack_relevant_ids") if gold == "code" else METRICS:
                 if metric not in x or metric not in y:
+                    if metric in x or metric in y:  # present on one side only: incomparable, reported
+                        absent.append({"case": list(key), "gold": gold, "metric": metric,
+                                       "missing_from": "after" if metric in x else "before"})
                     continue
                 verdict = _better(metric, x[metric] if metric != "prepack_relevant_ids" else bool(x[metric]),
                                   y[metric] if metric != "prepack_relevant_ids" else bool(y[metric]))
@@ -73,7 +77,8 @@ def diff(before: dict, after: dict) -> dict:
         unchanged += not row_changed
     counts = Counter(c["kind"] for c in changes)
     return {"cases": len(old), "unchanged_cases": unchanged,
-            "gained": counts.get("gain", 0), "lost": counts.get("loss", 0), "changes": changes}
+            "gained": counts.get("gain", 0), "lost": counts.get("loss", 0), "changes": changes,
+            "absent": absent}
 
 
 def main() -> int:
@@ -81,6 +86,8 @@ def main() -> int:
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--allow-absent", action="store_true",
+                        help="exit 0/1 on gains/losses even when a metric is present in one input only (default: exit 2)")
     args = parser.parse_args()
     result = diff(json.loads(args.before.read_text(encoding="utf-8")), json.loads(args.after.read_text(encoding="utf-8")))
     if args.json:
@@ -89,8 +96,13 @@ def main() -> int:
         for c in result["changes"]:
             print(c["kind"], *c["case"], c["gold"], c["metric"], c["before"], "->", c["after"],
                   "stage", " -> ".join(str(s) for s in c["stage"]))
+        for a in result["absent"]:
+            print("absent", *a["case"], a["gold"], a["metric"], "missing from", a["missing_from"])
         print(f"{result['cases']} cases | {result['unchanged_cases']} unchanged | "
-              f"{result['gained']} metric gains | {result['lost']} metric losses")
+              f"{result['gained']} metric gains | {result['lost']} metric losses | "
+              f"{len(result['absent'])} metrics present in one input only (not compared)")
+    if result["absent"] and not args.allow_absent:
+        return 2
     return int(result["lost"] > 0)
 
 

@@ -343,15 +343,27 @@ delivered as a seed or neighbor. Document citations cannot satisfy code gold.
 Seed labels and mention-link inventories help investigate displacement and missing
 connections; a packed mention edge alone does not establish causal improvement.
 
-Each row also records `diagnosis` and `code_diagnosis`: the first stage that lost
-every target (`missing_candidate`, `lifecycle_suppressed`, `label_cap`,
-`displaced_by_docs`, `poor_ordering`, `truncation`, or `delivered`). They come
-from the opt-in trace in `grag.retrieval.trace`, which records node IDs, labels,
-scores, ranks and per-stage latency, never query text or node bodies, and never
-changes a reply. Outside the harness, set `GRAG_RETRIEVAL_TRACE=/path/trace.jsonl`
-to append one line per search. Compare two reports case by case with
-`python tests/retrieval_diff.py before.json after.json`; it refuses reports built
-from different corpora, judgments, code gold, surfaces or case matrices.
+Each row also records `diagnosis` and `code_diagnosis` (with `*_detail`): where
+every target was lost. The verdict checks the packed reply first and walks back:
+`packed` (in the reply; not proof an agent read or cited it), `truncation`,
+`label_cap`, `not_selected` (ranked below the seeds; tagged with the hypothesis
+`docs_ahead` when most results ahead of it are documents, which only a paired run
+can confirm), `lifecycle_suppressed`, `seed_selection` (never retrieved, but within
+the hops of a retrieved candidate that was not selected) or `missing_candidate`.
+Trace lists are bounded to 256 entries in pipeline order (seeds first) with full
+totals and completeness flags; when a verdict would rest on a sampled list that does
+not contain the target, it is `indeterminate`. Without the harness's reachability
+check, a never-retrieved target is `not_reached`. Push outcomes (`delivered`,
+`gate_abstention`, `already_delivered`) appear only when a hook attached its
+decision to the search trace (`record_push_outcome`); a search trace alone never
+claims delivery. The trace records node IDs, labels, scores, ranks and per-stage
+latency, never query text or node bodies, and never changes a reply. Outside the
+harness, set `GRAG_RETRIEVAL_TRACE=/path/trace.jsonl` to append one line per search
+(push outcomes are separate lines with the same `trace_id`). Compare two reports
+case by case with `python tests/retrieval_diff.py before.json after.json`; it
+refuses reports built from different corpora, judgments, code gold, surfaces or
+case matrices, and lists a metric present in only one report instead of counting it
+(exit status 2 unless `--allow-absent`).
 
 `--surface mcp --check-baseline` gates the MCP text packing separately against
 `tests/fixtures/retrieval_mcp_baseline.json`. MCP replies carry only the text an
