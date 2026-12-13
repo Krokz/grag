@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Literal, ParamSpec, TypeVar
 
+from grag.core.compact_ids import display as display_id
 from grag.core.limits import bounded_work, charge
 from grag.core.types import (
     PROVENANCE_SOURCE,
@@ -132,7 +133,7 @@ def _render_props(props: dict[str, Any], skip: set[str]) -> str:
 
 
 def _node_line(node: NodeRecord) -> str:
-    line = node.id
+    line = display_id(node.id)
     skip = {PROVENANCE_SOURCE, "_source_changed"}
     # The line already opens with the canonical 'Label:key' id; a primary-key
     # property repeating that exact key adds no information to the rendering.
@@ -159,7 +160,7 @@ def _node_line(node: NodeRecord) -> str:
 def _edge_line(edge: EdgeRecord) -> str:
     rendered = _render_props(edge.properties, skip=set())
     inner = edge.type + (f" {rendered}" if rendered else "")
-    return f"{edge.source} -[{inner}]-> {edge.target}"
+    return f"{display_id(edge.source)} -[{inner}]-> {display_id(edge.target)}"
 
 
 def _ordered_nodes(subgraph: Subgraph, seed_ids: list[str] | None) -> list[NodeRecord]:
@@ -225,7 +226,7 @@ def pack_context(
         charge("packing_steps")
         text = "\n".join([
             *(_node_line(n) for n in ns),
-            *(f"{e.node_id} [excerpt {e.property} chars {e.offset}:{e.end} of {e.total_chars}] "
+            *(f"{display_id(e.node_id)} [excerpt {e.property} chars {e.offset}:{e.end} of {e.total_chars}] "
               f"{_render_value(e.text)}" for e in kept_excerpts),
             *(_edge_line(e) for e in es),
         ])
