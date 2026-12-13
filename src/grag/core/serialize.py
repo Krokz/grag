@@ -130,6 +130,7 @@ def pack_context(
     *,
     measure: Callable[[PackedContext], int] | None = None,
     excerpts: list[TextExcerpt] | None = None,
+    reserve: list[str] | None = None,
 ) -> PackedContext:
     """Pack complete values and coherent edges, with explicit omission counts.
 
@@ -140,6 +141,8 @@ def pack_context(
     keeps its short preview, and later filling still considers whole docstrings.
     Property values stay whole. Optional exact excerpts are separately marked
     partial evidence; the omitted full STRING remains available through paging.
+    ``reserve`` names neighbors to admit as compact citations (citation and
+    lifecycle fields only, plus one connecting edge) before seed prose.
     """
 
     def public(props: dict[str, Any]) -> dict[str, Any]:
@@ -274,6 +277,26 @@ def pack_context(
         node.properties.update(citation)
         if cost(build(kept_nodes, kept_edges)) > token_budget:
             node.properties.clear()
+    # Reserved neighbors: a compact citation (path, lines, guard) plus one
+    # connecting edge, admitted before seed prose so a relevant neighbor is not
+    # crowded out by seed docstrings. Callers choose which ids qualify.
+    node_by_id = {n.id: n for n in nodes}
+    for nid in reserve or []:
+        neighbor = node_by_id.get(nid)
+        if neighbor is None or nid in kept_ids:
+            continue
+        links = [e for e in adjacent.get(nid, []) if {e.source, e.target} <= kept_ids | {nid}]
+        if not links:
+            continue
+        compact = neighbor.model_copy(update={"properties": {k: v for k, v in neighbor.properties.items() if k in _CITATION_PROPS}})
+        bare = links[0].model_copy(update={"properties": {}})
+        if cost(build([*kept_nodes, compact], [*kept_edges, bare])) > token_budget:
+            continue
+        kept_nodes.append(compact)
+        kept_ids.add(nid)
+        kept_edges.append(bare)
+        edge_ids.add(links[0].id)
+
     priority = {
         # Current handoff fields precede potentially historical narrative.
         # This controls field packing, never task ranking or lifecycle truth.
@@ -282,7 +305,10 @@ def pack_context(
                                        "body", "text", "rationale", "docstring", "description",
                                        "title", "name", "status", "signature"))
     }
-    secondary = {"id", "path", "language", "is_method", "meta", "heading_path", "ingested_at", "git_commit", "git_branch"}
+    # Housekeeping and diagnostics: filled only after every admitted record and
+    # neighbor has its evidence. Module.code_coverage is a multi-KB JSON report.
+    secondary = {"id", "path", "language", "is_method", "meta", "heading_path", "ingested_at", "git_commit", "git_branch",
+                 "code_coverage"}
     excerpt_map: dict[tuple[str, str], list[TextExcerpt]] = {}
     for excerpt in excerpts or []:
         excerpt_map.setdefault((excerpt.node_id, excerpt.property), []).append(excerpt)
