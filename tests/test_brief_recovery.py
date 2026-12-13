@@ -221,7 +221,7 @@ def test_newer_stale_mark_survives_an_overlapping_reconcile(checkout, monkeypatc
     with GraphClient(config) as client:
         assert brief.reconcile(client, out) is None
     assert not _page(out, "normal").exists()
-    assert (out / brief.STALE).read_text().strip() == newer["token"]
+    assert brief.stale_tokens(out) == {newer["token"]}
 
 
 def test_owner_refresh_failure_keeps_pending_until_prompt_reconciles(checkout, monkeypatch, tmp_path):

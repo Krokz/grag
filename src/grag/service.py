@@ -180,6 +180,7 @@ class GragService:
         self.brief_targets: set[Path] = set()
         self._brief_refresh = False
         self._brief_pending = False
+        self._brief_unmarked: set[Path] = set()  # targets whose stale mark could not be written
         self._brief_lock = threading.Lock()
 
     @contextmanager
@@ -328,7 +329,10 @@ class GragService:
             try:
                 mark_stale(target)
             except OSError:
+                # The write stands. Without a mark only this owner knows; sync anyway.
                 log.warning("could not mark the push brief at %s stale", target, exc_info=True)
+                with self._brief_lock:
+                    self._brief_unmarked.add(target)
         with self._brief_lock:
             if self._brief_pending:
                 return
@@ -347,7 +351,13 @@ class GragService:
         client = GraphClient(self.config)
         client.service = self
         for target in list(self.brief_targets):
-            error = reconcile(client, target)
+            with self._brief_lock:
+                force = target in self._brief_unmarked
+                self._brief_unmarked.discard(target)
+            error = reconcile(client, target, force=force)
+            if error and force:
+                with self._brief_lock:
+                    self._brief_unmarked.add(target)
             if error:
                 log.warning("push brief refresh failed for %s: %s (the next hook retries)", target, error)
 

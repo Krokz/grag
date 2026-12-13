@@ -439,7 +439,11 @@ INVENTORY_PAGE = 100
 # index says so and nothing is pruned on that run (records stay in the graph).
 INVENTORY_LIMIT = 10_000
 MANIFEST = ".manifest.json"  # pages this directory's syncs wrote, with the content last written
-STALE = ".stale"  # a committed write the brief may not reflect yet; the next hook reconciles
+# Committed writes the brief may not reflect yet: one file per mark, never rewritten.
+# A sync clears only the marks it saw before it started, so a mark published at any
+# later moment survives; no lock is shared with writers. The next hook reconciles.
+STALE = ".stale.d"
+LEGACY_STALE = ".stale"  # single-file mark written by older grag versions; still honoured
 PRESERVED = "_preserved"  # edited generated pages moved aside instead of deleted
 _INDEX_NAME = "INDEX.md"
 
@@ -849,40 +853,103 @@ def _sync_locked(client: GraphClient, out: Path) -> dict:
 
 
 def mark_stale(target: Path) -> str:
-    """Record that a committed write may not be reflected in `target` yet. Returns a token;
-    only a sync that started after the latest mark clears it."""
-    token = f"{time.time_ns()}-{os.getpid()}"
-    _atomic_write(target / STALE, token + "\n")
-    return token
+    """Record that a committed write may not be reflected in `target` yet. Returns the
+    mark's token. Each mark is its own file, created exclusively, so concurrent writers in
+    any process never overwrite or remove each other's marks, and a writer killed midway
+    leaves at worst an empty mark, which the next sync clears."""
+    pending = target / STALE
+    for _attempt in range(20):
+        token = f"{time.time_ns()}-{os.getpid()}-{os.urandom(4).hex()}"
+        try:
+            pending.mkdir(parents=True, exist_ok=True)
+            fd = os.open(pending / token, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except (FileNotFoundError, FileExistsError):
+            continue  # a cleanup removed the empty folder in between, or a name clash
+        try:
+            os.write(fd, (dt.datetime.now(dt.UTC).isoformat() + "\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_dir(pending)
+        return token
+    raise OSError(f"could not record a pending mark in {pending}")
+
+
+def _fsync_dir(path: Path) -> None:
+    """Best effort: make a new directory entry durable (not supported on Windows)."""
+    with suppress(OSError, AttributeError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def stale_tokens(target: Path) -> set[str]:
+    """The marks pending now. A legacy single-file mark is first moved, atomically, into the
+    mark folder, so an older writer that marks again afterwards creates a new pending mark."""
+    pending = target / STALE
+    legacy = target / LEGACY_STALE
+    if legacy.is_file():
+        with suppress(FileNotFoundError):
+            pending.mkdir(parents=True, exist_ok=True)
+            os.replace(legacy, pending / f"legacy-{time.time_ns()}-{os.getpid()}")
+    try:
+        return {entry.name for entry in os.scandir(pending) if entry.is_file()}
+    except FileNotFoundError:
+        return set()
+
+
+def _clear_marks(target: Path, tokens: set[str]) -> None:
+    """Remove exactly the marks a finished sync covered. Marks added since stay. A mark that
+    cannot be removed now (a scanner holding it on Windows) only costs one extra sync."""
+    pending = target / STALE
+    for token in tokens:
+        with suppress(OSError):
+            (pending / token).unlink(missing_ok=True)
+    with suppress(OSError):
+        pending.rmdir()  # only when empty; a concurrent writer simply recreates it
 
 
 def refresh(client: GraphClient, target: Path | None) -> str | None:
-    """The shared post-commit refresh: mark the brief stale, re-sync, clear the mark.
+    """The shared post-commit refresh: mark the brief stale, re-sync, clear the marks the
+    sync covered.
 
     Returns None on success (or when there is no brief), else a message. A failure never
-    means the write rolled back: the write is committed, the stale mark stays, and the
-    next prompt hook (or ``grag brief sync``) reconciles the files."""
+    means the write rolled back: the write is committed, the mark stays, and the next
+    prompt hook (or ``grag brief sync``) reconciles the files. If the mark itself cannot be
+    recorded, the sync still runs; only when that fails too does the message say that no
+    pending mark exists."""
     if target is None:
         return None
+    unmarked: OSError | None = None
     try:
-        token = mark_stale(target)
+        mark_stale(target)
+    except OSError as exc:
+        unmarked = exc
+    try:
+        covered = stale_tokens(target)  # includes this write's mark
         sync(client, target)
-        if (_read(target / STALE) or "").strip() == token:
-            (target / STALE).unlink(missing_ok=True)
+        _clear_marks(target, covered)
     except Exception as exc:  # noqa: BLE001 - reported to the caller; the write stands
+        if unmarked is not None:
+            return (f"{type(exc).__name__}: {exc}; no pending mark could be recorded either "
+                    f"({unmarked}), so run 'grag brief sync'")
         return f"{type(exc).__name__}: {exc}"
     return None
 
 
-def reconcile(client: GraphClient, target: Path | None) -> str | None:
-    """Re-sync `target` if a write marked it stale and no refresh finished since."""
-    if target is None or not (target / STALE).exists():
+def reconcile(client: GraphClient, target: Path | None, *, force: bool = False) -> str | None:
+    """Re-sync `target` if a write marked it stale and no sync covering that mark finished
+    since, or always with `force` (a write whose mark could not be recorded)."""
+    if target is None:
         return None
-    token = (_read(target / STALE) or "").strip()
     try:
+        covered = stale_tokens(target)
+        if not covered and not force:
+            return None
         sync(client, target)
-        if (_read(target / STALE) or "").strip() == token:
-            (target / STALE).unlink(missing_ok=True)
+        _clear_marks(target, covered)
     except Exception as exc:  # noqa: BLE001 - hooks fail open
         return f"{type(exc).__name__}: {exc}"
     return None

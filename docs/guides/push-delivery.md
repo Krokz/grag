@@ -52,8 +52,13 @@ them has its own grag section.
 - **Rendered briefs:** `INDEX.md` lists every current record (the session-start list
   shows only the 30 most recent). A retired, superseded or deleted record's file is
   removed by the refresh after the write. If that refresh fails, the write still stands:
-  the command says so, `.grag/brief/.stale` stays, and the next prompt hook (or
-  `grag brief sync`) finishes it. A running server refreshes the briefs it knows (from
+  the command says so, a pending mark stays in `.grag/brief/.stale.d/`, and the next
+  prompt hook (or `grag brief sync`) finishes it. Each committed write adds its own mark
+  file and a sync removes only the marks that existed before it started, so a write that
+  lands during a sync, from any process, keeps its mark; no lock is shared with writers,
+  and a killed writer or sync leaves marks the next prompt clears. A `.grag/brief/.stale`
+  file left by an older grag is still honoured. If even the mark cannot be written, the
+  refresh still runs, and if that fails too the warning says to run `grag brief sync`. A running server refreshes the briefs it knows (from
   hook events, the writing checkout, or a database kept in the checkout's `.grag`
   folder) in the background; an MCP write from a checkout it has not seen is picked up
   at that checkout's next session start. Which files grag wrote, and their content, is
@@ -63,7 +68,7 @@ them has its own grag section.
   original is replaced, whatever its encoding) and listed in `INDEX.md` instead of being
   lost. A page grag cannot read, back up, rewrite or remove (for example a file another
   program holds open) is left exactly as it is: the other pages still update, `INDEX.md`
-  lists it under "Not updated", the command warns, `.stale` stays and the next refresh
+  lists it under "Not updated", the command warns, the mark stays and the next refresh
   retries it. Above 10,000 records of one type the index says it may be incomplete
   and nothing is removed on that run.
 - **Freshness:** only files the note cites are checked. A change elsewhere can
