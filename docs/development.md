@@ -377,10 +377,15 @@ A second, opt-in corpus checks the same idea outside grag's own sources:
 uses a local Requests v2.32.5 checkout or sdist (no download) and reports symbol
 lookups (`exact`), behavior questions (`question`) and Function-filtered questions
 per hop and budget. `--compare earlier.json` lists per-case gains and losses and
-fails on a loss. Ordinary `pytest` never runs it. It copies the sources (hashes
-checked) to a fixed-name staging folder whose path is exactly 96 characters, so
-reports are identical from any checkout location and across runs; earlier reports,
-built from the checkout path itself, are refused by `--compare`.
+fails on a loss, a missing or a duplicate row. Ordinary `pytest` never runs it. Each
+run copies the sources (hashes checked) into its own new temporary folder at a path
+of exactly 96 characters and removes only that folder, so parallel runs never share
+files. The fixture gets one logical repository key (production `<name>-<64 hex>` form,
+hashed from the version and source hashes, not the temporary path), so reports are
+identical from any checkout location or temporary root. Reports record that identity,
+the installed grag and the case settings; `--compare` refuses reports that differ in
+any of them. A run killed with SIGKILL leaves its own `grag-requests-*` folder behind;
+no other run touches it.
 
 Use `--hops 0 1 2` for an additional expansion diagnostic: a chunk can need two
 hops through its section to reach a mentioned function. This produces a different
