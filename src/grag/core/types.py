@@ -482,7 +482,8 @@ class SearchResponse(RetrievalMetadata):
     similarity: dict[str, float] | None = None
     similarity_model: str | None = None  # the embedding model that produced them
     # Only with SearchRequest.intent: seed ID -> why the pairing selection placed it.
-    selection: dict[str, str] | None = None
+    # Shown in the MCP footer's seeds; not serialized, so REST bytes are unchanged.
+    selection: dict[str, str] | None = Field(default=None, exclude=True)
 
     @model_serializer(mode="wrap")
     def _omit_unrequested_similarity(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
