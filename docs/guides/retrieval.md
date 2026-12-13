@@ -140,7 +140,13 @@ Development: under budget pressure, additional selected code results can keep
 their source, line range and lifecycle qualifiers while omitting their docstrings.
 The leading result still gets its short preview. Omitted docstrings remain stored;
 read the cited source or request `get_context(text_property="docstring")` for detail.
-Expanded neighbors and authored memory prose keep their existing packing policy.
+Expanded neighbors and authored memory prose keep their existing packing policy,
+with one addition: up to three directly connected neighbors whose own name or
+text adds query terms the seeds do not already cover can keep a compact citation
+(source, line range, lifecycle qualifiers and `_revision`) plus one connecting
+edge before seed prose is filled. Unrelated neighbors and module/file nodes never
+qualify, so a result does not gain neighbors just because expansion found some.
+`Module.code_coverage` diagnostics are filled with other bookkeeping, after evidence.
 
 ### What the budget counts
 
