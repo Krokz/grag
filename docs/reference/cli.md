@@ -53,8 +53,8 @@ corrections, retry semantics and the difference between retraction and deletion.
 ### Retries across an upgrade
 
 A receipt written by this version starts with flags naming the encodings it
-keeps distinct (`g:` for observed guards) and replays only for the identical
-request. A receipt from an earlier version replays for the same
+keeps distinct (`cg:`: create-only provenance and observed guards) and
+replays only for the identical request. A receipt from an earlier version replays for the same
 command after an upgrade only when the stored receipt and history prove both
 encodings wrote the same values; otherwise the retry is refused with
 `operation_id_conflict`, nothing is written, and the stored receipt is never
@@ -62,11 +62,26 @@ changed. To reconcile a refusal, check whether the earlier write landed with
 `grag inspect Label:key --history`, then use a new `--operation-id` for any
 further change.
 
-| Earlier receipt (unprefixed) | Retried by this version | Result |
+Earlier clients chose the default `grag remember` source themselves; this
+version sends it as create-only provenance that never replaces a stored source.
+PR 20 also sent the revision read before `--overwrite --track-history` as an
+explicit `expected_revision`. Both differences are reconciled from the
+receipt, alone or together:
+
+| Earlier receipt (without that flag) | Outcome recorded in the receipt | Result for the same command |
 | --- | --- | --- |
-| Any request this version encodes identically (main, PR 20, PR 19 with explicit `--source`) | same command | replays |
-| PR 20 `remember --overwrite --track-history` (observed revision sent as `expected_revision`) | same command | replays when history holds the entry before the receipt's revision, or the receipt says the write created the record; refused if that entry is missing |
-| Explicit `--expected-revision` with a different value, or any changed text, key, label, reason, source or mode | — | refused |
+| main, PR 20 or PR 19 create (`source='grag remember'`) | created | replays |
+| PR 19 update (source omitted) | existed | replays |
+| main or PR 20 update (`source='grag remember'`) of a history-tracked record | existed, history shows the prior source was `grag remember` | replays |
+| main or PR 20 update of an untracked record, or of a tracked record with another prior source | existed | refused: the previous source is unknown or differs |
+| PR 20 `remember --overwrite --track-history` | history holds the entry before the receipt's revision, or the write created the record | replays (with the source rules above when `--source` is omitted) |
+| PR 20 tracked overwrite whose earlier history entry is missing | — | refused |
+| API create with the source omitted | created | refused: this command would have set a source |
+| An explicit `--expected-revision` with another value, or any changed text, key, label, reason, source or mode | — | refused |
+
+Against an owner process that predates create-only provenance or observed
+guards, `remember` is refused before sending; restart the owner (or pass
+`--source`).
 
 
 ## Select a database

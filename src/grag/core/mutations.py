@@ -202,10 +202,10 @@ def _prepare(
 
 
 # A receipt's digest is prefixed with the request encodings its writer kept
-# distinct: "g" for observed guards (and "c" for create-only provenance, in
-# versions that have it). A digest without a flag was written by an earlier
-# grag; only those receipts are checked against that flag's legacy encoding.
-RECEIPT_FLAGS = "g"
+# distinct: "g" for observed guards, "c" for create-only provenance. A digest
+# without a flag was written by an earlier grag (or by a lineage that lacked
+# that field); only then is it checked against that flag's legacy encoding.
+RECEIPT_FLAGS = "cg"
 
 
 def split_receipt_digest(stored: str) -> tuple[str, str]:
@@ -244,36 +244,91 @@ def _history_before(engine: Engine, identity: str, revision: str) -> list[dict[s
             if seq >= 1 and seq - 1 in by_seq and by_seq[seq].get("revision") == revision]
 
 
+def _source_forms(
+    node: UpsertNode, disposition: str | None, prior_sources: list[str | None]
+) -> list[tuple[UpsertNode, str | None, str]]:
+    """Earlier encodings of create-only provenance, with why each is (not) equivalent.
+
+    Clients before create_source resolved the default themselves. main and
+    PR 20 always sent the CLI default as an explicit source; PR 19 sent it only
+    when its pre-check found no record and omitted it otherwise. Each form
+    writes the same values as this request only under one stored outcome:
+    the explicit form when the write created the node, or when tracked history
+    shows the node already had that source; the omitted form when the node
+    already existed. Returns (node, refusal or None, description).
+    """
+    if node.create_source is None or node.source is not None:
+        return []
+    unknown = "the receipt does not record whether the write created the node"
+    explicit_ok = disposition == "created" or (
+        disposition in ("recorded", "not_recorded") and bool(prior_sources)
+        and all(source == node.create_source for source in prior_sources))
+    omitted = node.model_copy(update={"create_source": None})
+    explicit = node.model_copy(update={"source": node.create_source, "create_source": None})
+    return [
+        (explicit,
+         None if explicit_ok else unknown if disposition is None else (
+             f"an earlier grag set source {node.create_source!r} on an existing node whose previous "
+             "source is not recorded in history; this request would leave that source unchanged"),
+         "client-resolved create provenance"),
+        (omitted,
+         None if disposition in ("recorded", "not_recorded") else unknown if disposition is None else (
+             f"an earlier grag created the node without a source; this request would have "
+             f"recorded {node.create_source!r}"),
+         "provenance omitted for an existing node"),
+    ]
+
+
 def _legacy_equivalent(
     engine: Engine, req: UpsertNodesRequest | UpsertEdgesRequest, stored: str, summary: MutationSummary,
     flags: str = "",
 ) -> str | None:
     """Name the earlier encoding of this same write, when durable evidence proves it.
 
-    Only receipts of single-node requests whose writer did not flag observed
-    guards ("g") qualify, and a candidate needs an exact digest match, never
-    the operation ID alone. A flagged receipt keeps explicit and observed
-    guards apart, so it is never matched here. PR 20 clients sent the
-    revision they observed for a tracked overwrite as expected_revision. The
-    value is recovered from the history entry that produced the receipt's
-    revision (or "absent" when the receipt says the write created the node);
-    nothing is guessed from current state, and the receipt is not rewritten.
+    Only receipts of single-node requests qualify, and each legacy encoding
+    only when the receipt's writer did not flag it ("g" keeps explicit and
+    observed guards apart, "c" explicit and create-only sources). A
+    candidate needs an exact digest match, never the operation ID alone, and
+    a stored outcome under which both encodings write the same values. Two
+    earlier encodings are recognised, alone or together: PR 20 sent a tracked
+    overwrite's observed revision as expected_revision (recovered from the
+    history entry that produced the receipt's revision, or "absent" when the
+    receipt says the write created the node), and clients before
+    create_source resolved the default source themselves. A digest match
+    whose outcome differs is refused with the reason. Nothing is read from
+    current state and the stored receipt is never rewritten.
     """
-    if not isinstance(req, UpsertNodesRequest) or len(req.nodes) != 1 or len(summary.revisions) != 1:
+    if not isinstance(req, UpsertNodesRequest) or len(req.nodes) != 1:
         return None
     node = req.nodes[0]
-    if node.observed_revision is None or "g" in flags:
+    identities = list(summary.history) or list(summary.revisions)
+    if len(identities) != 1:
         return None
-    ((identity, revision),) = summary.revisions.items()
-    candidates = list(dict.fromkeys(
-        entry["revision"] for entry in _history_before(engine, identity, revision) if entry.get("revision")))
-    if summary.history.get(identity) == "created":
-        candidates.append("absent")
-    for prior in candidates:
-        legacy = req.model_copy(update={"nodes": [node.model_copy(
-            update={"expected_revision": prior, "observed_revision": None})]})
-        if request_digest(legacy) == stored:
-            return "observed revision sent as expected_revision"
+    identity = identities[0]
+    disposition = summary.history.get(identity)
+    revision = summary.revisions.get(identity)
+    prior = _history_before(engine, identity, revision) if revision else []
+    forms: list[tuple[UpsertNode, str | None, str]] = [(node, None, "")]
+    if "c" not in flags:
+        forms += _source_forms(node, disposition, [entry.get("source") for entry in prior])
+    guards: list[tuple[str | None, str]] = [(None, "")]
+    if node.observed_revision is not None and "g" not in flags:
+        values = list(dict.fromkeys(entry["revision"] for entry in prior if entry.get("revision")))
+        if disposition == "created":
+            values.append("absent")
+        guards += [(value, "observed revision sent as expected_revision") for value in values]
+    for candidate, refusal, source_note in forms:
+        for value, guard_note in guards:
+            encoded = candidate if value is None else candidate.model_copy(
+                update={"expected_revision": value, "observed_revision": None})
+            if encoded is node:
+                continue  # the current encoding was already compared
+            if request_digest(req.model_copy(update={"nodes": [encoded]})) != stored:
+                continue
+            if refusal is not None:
+                landed = f" That write is committed (revision {revision})." if revision else ""
+                raise _operation_conflict(req.operation_id or "", refusal + "." + landed)
+            return "; ".join(note for note in (source_note, guard_note) if note)
     return None
 
 
@@ -328,8 +383,9 @@ def _resolve_create_source(engine: Engine, nodes: list[UpsertNode]) -> list[Upse
 def request_digest(req: UpsertNodesRequest | UpsertEdgesRequest) -> str:
     """Retry identity for a mutation request: everything the caller intends.
 
-    Requests without an observed guard hash exactly as before, so persisted
-    receipts keep replaying. An observed guard contributes only its presence.
+    Requests without an observed guard or create_source hash exactly as
+    before, so persisted receipts keep replaying. An observed guard
+    contributes only its presence.
     """
     try:
         payload = req.model_dump(mode="json", exclude={"operation_id", "anchor_roots"})

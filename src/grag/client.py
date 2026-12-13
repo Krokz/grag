@@ -178,13 +178,22 @@ class GraphClient:
             for node, item in zip(req.nodes, payload["nodes"], strict=True):
                 if node.evidence is not None:
                     item["evidence"] = node.evidence.model_dump(mode="json", exclude_unset=True)
-                if item.get("create_source") is None or self.capabilities.get("create_source", 0) < 1:
-                    item.pop("create_source", None)  # older owners forbid it; provenance is best effort
+                if item.get("create_source") is None:
+                    item.pop("create_source", None)  # older owners forbid the unset field
                 # Older owners forbid unknown fields; omit the internal guard
                 # unless it is set, and then only send it to an owner that
                 # declares support.
                 if item.get("observed_revision") is None:
                     item.pop("observed_revision", None)
+            # Dropping a set create_source would silently change what is written
+            # (and the retry identity), so an older owner is refused instead.
+            if any(node.create_source is not None for node in req.nodes) and (
+                self.capabilities.get("create_source", 0) < 1
+            ):
+                raise ConfigurationError(
+                    "The running owner does not support create-only provenance.",
+                    hint="Restart that server with the updated grag installation, or pass an explicit source, then retry. No write request was sent.",
+                )
             if any(node.observed_revision is not None for node in req.nodes) and (
                 self.capabilities.get("observed_guard", 0) < 1
             ):
