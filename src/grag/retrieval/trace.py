@@ -157,14 +157,15 @@ def record_push_outcome(*, delivered: Iterable[str], already_delivered: Iterable
 
 
 def explain(trace: dict | None, is_target: Callable[[str], bool], *, top_k: int | None = None,
-            reachable: Callable[[], bool] | None = None) -> dict[str, Any]:
+            reachable: Callable[[], Any] | None = None) -> dict[str, Any]:
     """The outcome for a target set, with the evidence it rests on.
 
     Checks the packed reply first, then walks back. A verdict that would rest on a
     sampled list not containing the target is "indeterminate". ``top_k`` defaults to
     the request's own. ``reachable`` (optional) answers whether a target is within the
-    search's hops of a retrieved candidate that was not selected; without it a
-    target that was never retrieved is "not_reached" rather than a guessed cause.
+    search's hops of a retrieved candidate that was not selected (a truthy dict
+    describing the path is kept under "via"); without it a target that was never
+    retrieved is "not_reached" rather than a guessed cause.
     """
     if not trace or trace.get("error"):
         return {"stage": "unavailable"}
@@ -214,10 +215,13 @@ def explain(trace: dict | None, is_target: Callable[[str], bool], *, top_k: int 
         return {"stage": "indeterminate", "missing": "excluded"}
     if reachable is None:
         return {"stage": "not_reached"}
-    return {"stage": "seed_selection" if reachable() else "missing_candidate"}
+    found = reachable()
+    if not found:
+        return {"stage": "missing_candidate"}
+    return {"stage": "seed_selection", **({"via": found} if isinstance(found, dict) else {})}
 
 
 def diagnose(trace: dict | None, is_target: Callable[[str], bool], *, top_k: int | None = None,
-             reachable: Callable[[], bool] | None = None) -> str:
+             reachable: Callable[[], Any] | None = None) -> str:
     """The stage name from explain()."""
     return str(explain(trace, is_target, top_k=top_k, reachable=reachable)["stage"])
