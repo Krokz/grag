@@ -380,7 +380,10 @@ class TextExcerpt(BaseModel):
 
 
 class RetrievalMetadata(BaseModel):
-    token_estimate: int = 0  # context text only, ceil(UTF-8 bytes / 4)
+    token_estimate: int = 0  # context text only, ceil(UTF-8 bytes / 4) unless token_estimator says otherwise
+    # How the estimates were counted (GragConfig.token_estimator). Not serialized:
+    # the MCP footer names a non-default estimator; REST callers chose it in config.
+    token_estimator: Literal["bytes", "hex"] = Field(default="bytes", exclude=True)
     # Measured on the serving transport: REST/Python bound the larger of compact
     # JSON and MCP text; MCP bounds only the text its caller receives.
     response_token_estimate: int = 0

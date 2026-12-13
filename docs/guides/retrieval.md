@@ -164,7 +164,20 @@ budget. The default remains 2000; supported budgets are **256–32,768**.
 The compact application payload is bounded to `4 * token_budget` UTF-8 bytes;
 this is **not a model-token guarantee**. Multilingual text, identifiers and JSON
 can cost more tokens than this estimate; count with your harness's tokenizer
-when enforcing a model context limit. Compared with v0.6.0, the same budget may
+when enforcing a model context limit.
+
+Code search replies are the main case: revisions and the repository key inside
+every code ID are 64-character hex strings, which OpenAI-style BPE tokenizers
+split into about 0.6 tokens per character instead of 0.25. On the development
+evaluation (24 natural code questions, one hop) a 2000 budget measured a median
+2919 `o200k_base` / 2856 `cl100k_base` tokens, and 4000 measured 5730 / 5640.
+`GRAG_TOKEN_ESTIMATOR=hex` (default `bytes`) keeps bytes/4 for ordinary text and
+charges lowercase hex runs of 16+ characters at 0.6 tokens per character. The
+same runs then measured 2042 / 2008 and 4056 / 4020: close to the budget, but it
+is still an estimate, not an upper bound. It packs less evidence per budget
+(cited code targets 5 → 3 of 12 at 2000), so raise the budget if you opt in.
+Replies packed under it say `"token_estimator":"hex"` in the MCP footer.
+Compared with v0.6.0, the same budget may
 return fewer records: `seeds` and `subgraph` now contain only packed records and
 properties, rather than an unbounded second copy of the retrieved graph.
 

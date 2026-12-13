@@ -21,6 +21,7 @@ from grag.core.engine import Engine, extract_subgraph, node_record_from_value
 from grag.core.errors import GragError, ResourceLimitError
 from grag.core.evidence import current_predicate, exclusion_reason
 from grag.core.limits import MAX_EXPANSION_PATHS, bounded_work, candidate_quota
+from grag.core.serialize import uses_config_estimator
 from grag.core.types import (
     FreshnessReport,
     ScoredNode,
@@ -87,6 +88,7 @@ def _promote_exact_identifiers(fused: list[ScoredNode], query: str) -> list[Scor
     return [*exact, *rest, *tail]
 
 
+@uses_config_estimator
 @bounded_work
 def search_knowledge(
     engine: Engine,
