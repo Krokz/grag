@@ -237,6 +237,10 @@ def main(argv: list[str] | None = None) -> int:
     remember.add_argument("--track-history", action="store_true", help="retain correction history; creates only unless --expected-revision is supplied")
     remember.add_argument("--reason", help="reason for this edit (also enables history)")
     remember.add_argument("--operation-id", help="durable retry ID; requires --id and an identical payload on retry")
+    remember.add_argument("--create-only", action="store_true",
+                          help="fail with a conflict if the ID already exists (no history unless --track-history)")
+    remember.add_argument("--overwrite", action="store_true",
+                          help="deliberately replace an existing ID; with --track-history/--reason the old value is kept in history")
     remember.add_argument("--json", action="store_true")
     inspect_node = sub.add_parser("inspect", help="read one whole node and its current revision (unfiltered; query response limits apply)")
     inspect_node.add_argument("node_id", help="canonical Label:key")

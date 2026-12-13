@@ -219,3 +219,77 @@ def test_new_memory_commands_use_existing_owner(graph, monkeypatch):
         node = run("inspect", "Memory:shared", "--json")["node"]
         assert "_expires_at" not in node and node["_review_state"] == "accepted"
         assert node["_evidence_state"] == "retracted"
+
+
+def test_plain_overwrite_still_succeeds_but_warns(graph):
+    """Legacy scripts keep working; the silent loss now names the safer options."""
+    _, run = graph
+    first = run("remember", "first", "--id", "policy", "--json")
+    assert first["history"] == {"Memory:policy": "created"} and first["warnings"] == []
+    second = run("remember", "second", "--id", "policy", "--json")
+    assert second["history"] == {"Memory:policy": "not_recorded"}
+    assert len(second["warnings"]) == 1 and "--create-only" in second["warnings"][0]
+    assert run("context", "Memory:policy", "--history", "--json")["history"]["entries"] == []
+    human = run("remember", "third", "--id", "policy")
+    assert "Warning: Memory:policy already existed" in human.out
+
+
+def test_create_only_refuses_an_existing_id_without_enabling_history(graph):
+    _, run = graph
+    created = run("remember", "first", "--id", "policy", "--create-only", "--json")
+    assert created["history"] == {"Memory:policy": "created"} and created["warnings"] == []
+    failed = run("remember", "second", "--id", "policy", "--create-only", success=False)
+    assert "conflict" in failed.err.lower()
+    assert run("inspect", "Memory:policy", "--json")["node"]["text"] == "first"
+    # Two writers creating the same ID: exactly one wins.
+    other = run("remember", "other writer", "--id", "policy", "--create-only", success=False)
+    assert "conflict" in other.err.lower()
+
+
+def test_deliberate_overwrite_is_quiet_and_can_keep_history(graph):
+    _, run = graph
+    run("remember", "first", "--id", "policy")
+    quiet = run("remember", "second", "--id", "policy", "--overwrite", "--json")
+    assert quiet["history"] == {"Memory:policy": "not_recorded"} and quiet["warnings"] == []
+    # With history: an existing untracked record is adopted with its old value as baseline.
+    kept = run("remember", "third", "--id", "policy", "--overwrite", "--reason", "replace policy", "--json")
+    assert kept["history"] == {"Memory:policy": "recorded"}
+    again = run("remember", "fourth", "--id", "policy", "--overwrite", "--track-history", "--json")
+    assert again["history"] == {"Memory:policy": "recorded"} and again["revision"] != kept["revision"]
+    history = run("context", "Memory:policy", "--history", "--json")["history"]["entries"]
+    assert len(history) >= 2
+    assert "second" in run("context", "Memory:policy", "--revision", "0", "--json")["context"]
+    # Missing IDs are simply created, tracked from the start.
+    fresh = run("remember", "new", "--id", "fresh", "--overwrite", "--track-history", "--json")
+    assert fresh["history"] == {"Memory:fresh": "created"}
+
+
+def test_guarded_update_and_stale_or_absent_revisions(graph):
+    _, run = graph
+    saved = run("remember", "v1", "--id", "policy", "--track-history", "--json")
+    updated = run("remember", "v2", "--id", "policy", "--expected-revision", saved["revision"], "--json")
+    assert updated["history"] == {"Memory:policy": "recorded"} and updated["warnings"] == []
+    stale = run("remember", "v3", "--id", "policy", "--expected-revision", saved["revision"], success=False)
+    assert "conflict" in stale.err.lower()
+    absent = run("remember", "v3", "--id", "policy", "--expected-revision", "absent", success=False)
+    assert "conflict" in absent.err.lower()
+
+
+@pytest.mark.parametrize("args", [
+    ("--overwrite", "--expected-revision", "absent"),
+    ("--create-only", "--overwrite"),
+    ("--create-only", "--expected-revision", "absent"),
+])
+def test_contradictory_write_modes_are_rejected_before_writing(graph, args):
+    _, run = graph
+    error = run("remember", "x", "--id", "policy", *args, success=False)
+    assert "remember --" in error.err
+    assert "Memory:policy" not in run("search", "x", "--json")["included_node_ids"]
+
+
+def test_custom_label_create_only_and_overwrite(graph):
+    _, run = graph
+    run("remember", "first", "--id", "a", "--label", "Note", "--create-only")
+    assert "conflict" in run("remember", "dup", "--id", "a", "--label", "Note", "--create-only", success=False).err.lower()
+    replaced = run("remember", "second", "--id", "a", "--label", "Note", "--overwrite", "--reason", "fix", "--json")
+    assert replaced["history"] == {"Note:a": "recorded"} and replaced["node_id"] == "Note:a"

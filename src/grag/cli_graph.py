@@ -62,6 +62,15 @@ def _inspect(client: GraphClient, args: argparse.Namespace) -> dict:
                      if key not in {"_ID", "_LABEL"} and value is not None}}
 
 
+def _current_revision(client: GraphClient, label: str, key: str) -> str:
+    """The node's current guard token, or "absent" when it does not exist yet."""
+    _, _, primary = _node_schema(client, make_node_id(label, key))
+    literal = json.dumps(key, ensure_ascii=False)
+    result = client.call("cypher_query", QueryRequest(
+        cypher=f"MATCH (n:{label}) WHERE n.{primary}={literal} RETURN n", limit=1))
+    return result["rows"][0][0]["_revision"] if result["rows"] else "absent"
+
+
 def _print_mutation(result: dict, client: GraphClient, args: argparse.Namespace, node_id: str) -> None:
     revisions = result.get("revisions", {})
     if revisions:
@@ -124,6 +133,11 @@ def graph_command(args: argparse.Namespace, cfg: GragConfig) -> int:
         return 0
     if args.cmd == "remember" and args.operation_id and not args.id:
         raise ConfigurationError("remember --operation-id requires --id so retries address the same memory.")
+    if args.cmd == "remember" and args.overwrite and args.expected_revision:
+        raise ConfigurationError("remember --overwrite replaces whatever is current; drop --expected-revision, "
+                                 "or drop --overwrite to guard the edit.")
+    if args.cmd == "remember" and args.create_only and (args.overwrite or args.expected_revision):
+        raise ConfigurationError("remember --create-only cannot be combined with --overwrite or --expected-revision.")
     if args.cmd == "retire" and args.expected_revision == "absent":
         raise ConfigurationError("retire requires an existing revision token; use grag inspect Label:key first.")
     with GraphClient(cfg) as client:
@@ -169,16 +183,31 @@ def graph_command(args: argparse.Namespace, cfg: GragConfig) -> int:
                 )
             key = args.id or str(uuid4())
             track = args.track_history or args.reason is not None
+            expected = args.expected_revision
+            if expected is None and (args.create_only or (track and not args.overwrite)):
+                expected = "absent"
+            client.call("define_schema", DefineSchemaRequest(node_tables=[spec]))
+            if expected is None and track and args.overwrite:
+                # Overwrite with history: guard against the revision read just now,
+                # so a concurrent edit still conflicts instead of being lost.
+                expected = _current_revision(client, args.label, key)
             request = UpsertNodesRequest(nodes=[UpsertNode(
                 label=args.label, key=key, properties={"text": args.text}, source=args.source,
-                expected_revision=args.expected_revision or ("absent" if track else None),
+                expected_revision=expected,
                 evidence=EvidenceUpdate(reason=args.reason) if track else None,
             )], operation_id=args.operation_id)
-            client.call("define_schema", DefineSchemaRequest(node_tables=[spec]))
             result = client.call(
                 "upsert_nodes", request,
             )
-            _print_mutation(result, client, args, make_node_id(args.label, key))
+            node_id = make_node_id(args.label, key)
+            if result.get("history", {}).get(node_id) == "not_recorded" and not args.overwrite:
+                result.setdefault("warnings", []).append(
+                    f"{node_id} already existed and was replaced without history or a revision guard; "
+                    "its previous text is not recoverable. Use --create-only to refuse existing IDs, "
+                    "--expected-revision (from grag inspect) for guarded edits, --track-history for "
+                    "history, or --overwrite to confirm a deliberate replacement and silence this warning."
+                )
+            _print_mutation(result, client, args, node_id)
         else:
             options = {
                 "hops": args.hops,
