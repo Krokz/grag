@@ -570,11 +570,48 @@ def _read(path: Path) -> str | None:
         return None
 
 
-def _atomic_write(path: Path, text: str) -> None:
+def _read_raw(path: Path) -> bytes | None:
+    """A managed page's exact bytes. Only a missing file is absence: any other read
+    error propagates, so an unreadable page is never mistaken for one to regenerate."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _decoded(raw: bytes) -> str | None:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+class BriefIncomplete(RuntimeError):
+    """Some pages could not be updated or removed. Every other page, the index and the
+    manifest were written; the failed pages keep their ownership and the stale mark
+    stays, so the next refresh or prompt hook retries them."""
+
+    def __init__(self, failed: dict[str, str]):
+        self.failed = dict(failed)
+        listed = "; ".join(f"{rel} ({reason})" for rel, reason in sorted(failed.items()))
+        super().__init__(f"{len(failed)} brief page(s) not updated, retried on the next refresh: {listed}")
 
 
 def _load_manifest(out: Path) -> dict[str, dict]:
@@ -621,6 +658,14 @@ def _legacy_page_id(path: Path) -> str | None:
     return None
 
 
+def _owned_raw(entry: dict | None, raw: bytes | None) -> bool:
+    """_owned on exact bytes: bytes that are not UTF-8 are never content a sync wrote."""
+    if entry is None or raw is None:
+        return False
+    digest = hashlib.sha256(raw).hexdigest()
+    return digest == entry.get("sha256") or digest == entry.get("previous")
+
+
 def _owned(entry: dict | None, text: str | None) -> bool:
     """The file still holds content this directory's sync wrote (the last or, after an
     interrupted sync, the previous version)."""
@@ -639,7 +684,27 @@ def _preserve(out: Path, rel: str, text: str) -> str:
     return target.relative_to(out).as_posix()
 
 
-def render_full_index(items: list[dict], *, complete: bool, preserved: list[str]) -> str:
+def _preserve_raw(out: Path, rel: str, raw: bytes) -> str:
+    """Copy a page's exact bytes aside, verified, before the original is replaced or
+    removed; returns the copy's path relative to `out`. A retry of the same failed
+    attempt reuses an identical earlier copy instead of making another. Raises OSError
+    (the caller then leaves the original untouched) if the copy cannot be made."""
+    target = out / PRESERVED / rel
+    if target.parent.is_dir():
+        for existing in sorted(target.parent.glob(f"{target.stem}*{target.suffix}")):
+            with suppress(OSError):
+                if existing.read_bytes() == raw:
+                    return existing.relative_to(out).as_posix()
+    if target.exists():
+        target = target.with_name(f"{target.stem}-{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%S%f}{target.suffix}")
+    _atomic_write_bytes(target, raw)
+    if target.read_bytes() != raw:
+        raise OSError(f"preserved copy {target} does not match the original")
+    return target.relative_to(out).as_posix()
+
+
+def render_full_index(items: list[dict], *, complete: bool, preserved: list[str],
+                      failed: dict[str, str] | None = None) -> str:
     text = render_index(items, link=True)
     if not complete:
         text += (f"\nThis list may be incomplete (a label holds more than {INVENTORY_LIMIT} records or "
@@ -649,6 +714,10 @@ def render_full_index(items: list[dict], *, complete: bool, preserved: list[str]
                  "left current memory, so they were moved here instead of being overwritten or deleted. "
                  "Copy anything you need into a record (`grag remember`), then delete the file.\n\n"
                  + "".join(f"- [{rel}]({rel})\n" for rel in preserved))
+    if failed:
+        text += ("\n## Not updated\n\nThese pages could not be updated or removed and may be out of date; "
+                 "the next refresh retries them.\n\n"
+                 + "".join(f"- `{rel}`: {reason}\n" for rel, reason in sorted(failed.items())))
     return text
 
 
@@ -711,15 +780,37 @@ def _sync_locked(client: GraphClient, out: Path) -> dict:
         pending[rel] = {"id": node_id, "sha256": _sha(text), "title": text.split("\n", 1)[0].removeprefix("## "),
                         **({"previous": prior} if prior else {})}
     _save_manifest(out, pending)
-    # Phase 2: pages, preserving local edits first.
+    # Phase 2: pages, preserving local edits first. A page that cannot be read, saved
+    # aside or written is left exactly as it is and keeps its previous ownership.
+    failed: dict[str, str] = {}
+    retained: dict[str, dict] = {}
+
+    def fail(rel: str, what: str, exc: BaseException) -> None:
+        failed[rel] = f"{what}: {type(exc).__name__}"
+        if rel in manifest:
+            retained[rel] = manifest[rel]
+
     for rel, (node_id, text) in rendered.items():
         path = out / rel
-        existing = _read(path)
-        if existing is not None and existing != text and not _owned(manifest.get(rel), existing):
-            legacy = rel not in manifest and _legacy_page_id(path) == node_id
-            if not (legacy and _without_freshness(existing) == _without_freshness(text)):
-                preserved_now.append(_preserve(out, rel, existing))
-        _atomic_write(path, text)
+        data = text.encode("utf-8")
+        try:
+            raw = _read_raw(path)
+        except OSError as exc:
+            fail(rel, "unreadable", exc)
+            continue
+        if raw is not None and raw != data and not _owned_raw(manifest.get(rel), raw):
+            existing = _decoded(raw)
+            legacy = existing is not None and rel not in manifest and _legacy_page_id(path) == node_id
+            if not (legacy and existing is not None and _without_freshness(existing) == _without_freshness(text)):
+                try:
+                    preserved_now.append(_preserve_raw(out, rel, raw))
+                except OSError as exc:
+                    fail(rel, "edited page could not be saved aside", exc)
+                    continue
+        try:
+            _atomic_write(path, text)
+        except OSError as exc:
+            fail(rel, "not written", exc)
     # Phase 3: pages of records that left current memory.
     candidates: dict[str, str | None] = {rel: entry.get("id") for rel, entry in manifest.items() if rel not in rendered}
     for page in out.glob("*/*.md"):
@@ -729,31 +820,49 @@ def _sync_locked(client: GraphClient, out: Path) -> dict:
             if legacy_id:
                 candidates[rel] = legacy_id
     gone = _not_current(client, sorted({i for i in candidates.values() if i})) if candidates else set()
-    final = {rel: pending[rel] for rel in rendered}
+    final = {rel: pending[rel] for rel in rendered if rel not in failed}
     removed = 0
     for rel, candidate in candidates.items():
         path = out / rel
-        existing = _read(path)
-        if existing is None:
+        try:
+            raw = _read_raw(path)
+        except OSError as exc:
+            fail(rel, "unreadable", exc)
+            continue
+        if raw is None:
             continue
         if candidate not in gone:
             if rel in manifest:
                 final[rel] = manifest[rel]  # still current (listing missed it): keep the page
             continue
-        if not _owned(manifest.get(rel), existing) and not (
-                rel not in manifest and candidate and _matches_record(client, candidate, existing)):
-            preserved_now.append(_preserve(out, rel, existing))
-        with suppress(OSError):
+        existing = _decoded(raw)
+        if not _owned_raw(manifest.get(rel), raw) and not (
+                rel not in manifest and candidate and existing is not None
+                and _matches_record(client, candidate, existing)):
+            try:
+                preserved_now.append(_preserve_raw(out, rel, raw))
+            except OSError as exc:
+                fail(rel, "edited page could not be saved aside", exc)
+                continue
+        try:
             path.unlink()
-            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            fail(rel, "not removed", exc)
+            continue
+        removed += 1
     listed = [item for item in items if _file_name(item["id"]) in final]
     shown = {_file_name(item["id"]) for item in listed}
     listed += [{"id": entry["id"], "title": entry.get("title", "")} for rel, entry in sorted(final.items())
                if rel not in shown and entry.get("id")]  # current, but missed by this listing
     preserved = sorted(p.relative_to(out).as_posix() for p in (out / PRESERVED).rglob("*.md")) \
         if (out / PRESERVED).is_dir() else []
-    _atomic_write(out / _INDEX_NAME, render_full_index(listed, complete=complete, preserved=preserved))
-    _save_manifest(out, final)
+    _atomic_write(out / _INDEX_NAME, render_full_index(listed, complete=complete, preserved=preserved, failed=failed))
+    # Failed pages stay owned (not linked from the index) so a retry can finish them.
+    _save_manifest(out, {**final, **retained})
+    if failed:
+        raise BriefIncomplete(failed)
     return {"index": str(out / _INDEX_NAME), "records": len(rendered), "removed": removed,
             "preserved": preserved_now, "complete": complete, "checked_at": checked, "pointer": POINTER}
 
@@ -1072,7 +1181,11 @@ def brief_command(args: Any, config: GragConfig) -> int:
         return 0
     with GraphClient(config) as client:
         if args.brief_cmd == "sync":
-            print(json.dumps(sync(client, Path(args.out)), ensure_ascii=False, indent=2))
+            try:
+                print(json.dumps(sync(client, Path(args.out)), ensure_ascii=False, indent=2))
+            except BriefIncomplete as exc:
+                print(f"grag brief sync: {exc}", file=sys.stderr)
+                return 1
         elif args.prompt is None:
             print(render_index(_index_items(client), link=False), end="")
         elif args.explain:

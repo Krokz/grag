@@ -59,8 +59,12 @@ them has its own grag section.
   at that checkout's next session start. Which files grag wrote, and their content, is
   recorded in `.grag/brief/.manifest.json`; grag only overwrites or removes those. If
   you edited a generated file and its record then changes or leaves current memory,
-  your version is moved to `.grag/brief/_preserved/` and listed in `INDEX.md` instead
-  of being lost. Above 10,000 records of one type the index says it may be incomplete
+  your version is copied byte for byte to `.grag/brief/_preserved/` (verified before the
+  original is replaced, whatever its encoding) and listed in `INDEX.md` instead of being
+  lost. A page grag cannot read, back up, rewrite or remove (for example a file another
+  program holds open) is left exactly as it is: the other pages still update, `INDEX.md`
+  lists it under "Not updated", the command warns, `.stale` stays and the next refresh
+  retries it. Above 10,000 records of one type the index says it may be incomplete
   and nothing is removed on that run.
 - **Freshness:** only files the note cites are checked. A change elsewhere can
   still make a note stale without a warning. When a cited file changes after a note
