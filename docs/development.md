@@ -343,6 +343,20 @@ delivered as a seed or neighbor. Document citations cannot satisfy code gold.
 Seed labels and mention-link inventories help investigate displacement and missing
 connections; a packed mention edge alone does not establish causal improvement.
 
+`--surface mcp --check-baseline` gates the MCP text packing separately against
+`tests/fixtures/retrieval_mcp_baseline.json`. MCP replies carry only the text an
+agent receives, so their delivered citations differ from REST. That gate also
+records `prepack_hit` per case, whether a code target reached the retrieved graph
+before packing, so a lost neighbor is caught even where delivery already failed.
+Refresh either baseline only with `--write-baseline` in a separate, reviewed run.
+
+A second, opt-in corpus checks the same idea outside grag's own sources:
+`python tests/external_requests_eval.py <requests>/src/requests --output out.json`
+uses a local Requests v2.32.5 checkout or sdist (no download) and reports symbol
+lookups (`exact`), behavior questions (`question`) and Function-filtered questions
+per hop and budget. `--compare earlier.json` lists per-case gains and losses and
+fails on a loss. Ordinary `pytest` never runs it.
+
 Use `--hops 0 1 2` for an additional expansion diagnostic: a chunk can need two
 hops through its section to reach a mentioned function. This produces a different
 case matrix, so compare it separately from the default 0/1-hop CI baseline.

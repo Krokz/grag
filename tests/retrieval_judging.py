@@ -50,6 +50,10 @@ from retrieval_variants import VARIANTS, ranking_variant
 
 JUDGMENTS = Path(__file__).parent / "fixtures" / "retrieval_judgments.json"
 BASELINE = Path(__file__).parent / "fixtures" / "retrieval_baseline.json"
+# MCP packs only the text an agent receives, so its delivered citations differ
+# from REST; it has its own per-case gate, including before-packing recall.
+MCP_BASELINE = Path(__file__).parent / "fixtures" / "retrieval_mcp_baseline.json"
+BASELINES = {"rest": BASELINE, "mcp": MCP_BASELINE}
 SOURCE_PREFIX = "fixture://grag/"
 
 
@@ -342,8 +346,12 @@ def compact_baseline(report):
     keys = ("scope", "case", "category", "batch", "hops", "budget", "candidate_hit", "top1_useful", "packed_navigation_hit", "selected_first_useful")
     return {**{k: report[k] for k in ("corpus_commit", "corpus_sha256", "judgments_sha256", "source_policy", "variant", "embeddings", "runtime", "summary")},
             **({"code_gold_sha256": report["code_gold_sha256"], "code_summary": report["code_summary"]} if "code_gold_sha256" in report else {}),
+            **({"surface": report["surface"]} if report.get("surface", "rest") != "rest" else {}),
             "results": [{**{k: r[k] for k in keys}, "has_hits": bool(r["returned_seeds"]),
-                         **({"code_navigation": {k: r["code_navigation"][k] for k in keys[6:]}} if "code_navigation" in r else {})}
+                         **({"code_navigation": {**{k: r["code_navigation"][k] for k in keys[6:]},
+                                                 **({"prepack_hit": bool(r["code_navigation"]["prepack_relevant_ids"])}
+                                                    if report.get("surface", "rest") != "rest" else {})}}
+                            if "code_navigation" in r else {})}
                         for r in report["results"]]}
 
 
@@ -353,6 +361,8 @@ def regressions(report, baseline):
             raise ValueError(f"Incomparable baseline: {key}")
     if "code_gold_sha256" in baseline and report.get("code_gold_sha256") != baseline["code_gold_sha256"]:
         raise ValueError("Incomparable baseline: code_gold_sha256")
+    if report.get("surface", "rest") != baseline.get("surface", "rest"):
+        raise ValueError("Incomparable baseline: surface")
     def key(row):
         return row["scope"], row["case"], row["hops"], row["budget"]
     current = {key(r): r for r in compact_baseline(report)["results"]}
@@ -368,7 +378,9 @@ def regressions(report, baseline):
             current_scores = after if gold == "mixed" else after.get(gold)
             if current_scores is None:
                 raise ValueError("Incomparable baseline: missing code_navigation metrics")
-            for metric in ("candidate_hit", "top1_useful", "packed_navigation_hit"):
+            for metric in ("candidate_hit", "top1_useful", "packed_navigation_hit", "prepack_hit"):
+                if metric not in previous:
+                    continue  # before-packing recall is tracked only where recorded
                 if previous[metric] and not current_scores[metric]:
                     failures.append({"case": key(before), "gold": gold, "metric": metric, "before": previous[metric], "after": current_scores[metric]})
             old_rank, new_rank = previous["selected_first_useful"], current_scores["selected_first_useful"]
@@ -386,7 +398,7 @@ if __name__ == "__main__":
     parser.add_argument("--embeddings", action="store_true", help="Use cached BGE-small offline; no downloads")
     parser.add_argument("--vector-only", action="store_true", help="With --embeddings, omit FTS to diagnose vector recall")
     parser.add_argument("--surface", choices=("rest", "mcp"), default="rest",
-                        help="Transport the response is packed for; the baseline gate uses the default rest contract")
+                        help="Transport the response is packed for; each surface has its own per-case baseline")
     parser.add_argument("--judgments", type=Path, default=JUDGMENTS,
                         help="Judgments manifest; the baseline gate uses the default pinned set")
     parser.add_argument("--write-baseline", type=Path, help="Explicitly write a reviewed per-case baseline")
@@ -406,6 +418,6 @@ if __name__ == "__main__":
     if args.write_baseline:
         args.write_baseline.write_text(json.dumps(compact_baseline(result), indent=2) + "\n", encoding="utf-8")
     if args.check_baseline:
-        failures = regressions(result, json.loads(BASELINE.read_text(encoding="utf-8")))
+        failures = regressions(result, json.loads(BASELINES[args.surface].read_text(encoding="utf-8")))
         if failures:
             raise SystemExit(json.dumps(failures, indent=2))
