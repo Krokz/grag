@@ -78,16 +78,18 @@ def _with_source_changes(subgraph: Subgraph) -> Subgraph:
     Apply after _with_revisions: the derived qualifier is never part of the guard
     token. Only files named in the record's source are checked, so an absent
     qualifier never proves the claim is current. The stored anchors are dropped.
+    Cited files are rehashed on every read, once per distinct path per call.
     """
     from grag.core.source_anchors import ANCHOR_PROP, CHANGED_PROP, changed_sources
 
+    seen: dict[str, str | None] = {}
     nodes = []
     for node in subgraph.nodes:
         if ANCHOR_PROP not in node.properties:
             nodes.append(node)
             continue
         props = {k: v for k, v in node.properties.items() if k != ANCHOR_PROP}
-        if changed := changed_sources(node.properties[ANCHOR_PROP]):
+        if changed := changed_sources(node.properties[ANCHOR_PROP], seen):
             props[CHANGED_PROP] = changed
         nodes.append(node.model_copy(update={"properties": props}))
     return Subgraph(nodes=nodes, edges=subgraph.edges)
