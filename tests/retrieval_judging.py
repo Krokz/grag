@@ -313,17 +313,29 @@ def evaluate(corpus: Path, directory: Path, *, budgets=(2000, 4000), hops=(0, 1)
                             return lambda node_id: node_id in nodes and any(matches(nodes[node_id], t, corpus) for t in gold)
 
                         def reachable(gold, hop=hop, ranked=ranked, selected=selected, service=service):
-                            """Is a gold node within `hop` of a retrieved but unselected candidate
-                            (the first 64)? Separates seed selection from a missing candidate."""
+                            """The best-ranked retrieved but unselected candidate (of the first 64)
+                            within `hop` of a gold node, with the edge on a one-hop path; None
+                            when there is none. Separates seed selection from a missing candidate."""
                             def check():
                                 chosen = {x.node.id for x in selected}
                                 unselected = [x for x in ranked if x.node.id not in chosen][:64]
                                 if not hop or not unselected:
-                                    return False
+                                    return None
                                 pk = search.pk_map_with_fallback(service.engine)
                                 expanded, _ = search._expand_neighborhood(
                                     service.engine, search._seed_refs(unselected, pk), hop, pk)
-                                return any(matches(n, t, corpus) for n in expanded.nodes for t in gold)
+                                hits = {n.id for n in expanded.nodes if any(matches(n, t, corpus) for t in gold)}
+                                if not hits:
+                                    return None
+                                rank = {x.node.id: i for i, x in enumerate(ranked, start=1)}
+                                paths = [(rank[e.source if e.target in hits else e.target], e.source, e.type, e.target)
+                                         for e in expanded.edges
+                                         if (e.target in hits and e.source in rank and e.source not in chosen)
+                                         or (e.source in hits and e.target in rank and e.target not in chosen)]
+                                if not paths:
+                                    return {"targets": sorted(hits)[:4]}
+                                r, source, kind, target = min(paths)
+                                return {"rank": r, "edge": [source, kind, target]}
                             return check
 
                         def diagnosis(gold, trace=trace):
