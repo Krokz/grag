@@ -13,6 +13,7 @@ from grag.core.types import (
     EvidenceUpdate,
     NodeTableSpec,
     PropertySpec,
+    QueryRequest,
     SearchRequest,
     SearchResponse,
     UpsertNode,
@@ -404,3 +405,23 @@ def test_hook_lite_imports_nothing_from_grag_and_falls_back_without_an_owner(tmp
     (tmp_path / ".grag" / "run" / f"{identity[:8]}.json").write_text(json.dumps({"host": "127.0.0.1", "port": 9}))
     monkeypatch.setattr(lite.sys, "stdin", type("S", (), {"buffer": __import__("io").BytesIO(b"{}")})())
     assert lite.main(["--db", str(tmp_path / "m.lbdb"), "claude"]) == 0 and len(calls) == 2  # owner gone: the full hook
+
+
+def test_resync_removes_pages_of_retired_records_but_keeps_user_files(graph, tmp_path):
+    config, _ = graph
+    out = tmp_path / "brief"
+    (out / "Decision").mkdir(parents=True)
+    mine = out / "Decision" / "my-notes-0123abcd.md"
+    mine.write_text("# mine\n`Decision:other` hand-written\n")
+    with GraphClient(config) as client:
+        brief.sync(client, out)
+        pages = sorted(p.name for p in (out / "Decision").glob("retry-budget-*.md"))
+        assert len(pages) == 1
+        revision = client.call("cypher_query", QueryRequest(
+            cypher="MATCH (n:Decision) WHERE n.id = 'retry-budget' RETURN n"))["rows"][0][0]["_revision"]
+        client.call("upsert_nodes", UpsertNodesRequest(nodes=[UpsertNode(
+            label="Decision", key="retry-budget", expected_revision=revision,
+            evidence=EvidenceUpdate(state="retracted"))]))
+        result = brief.sync(client, out)
+    assert result["removed"] == 1 and not list((out / "Decision").glob("retry-budget-*.md"))
+    assert mine.read_text().startswith("# mine")
