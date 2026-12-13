@@ -13,6 +13,8 @@ from grag.core.types import (
     EvidenceUpdate,
     NodeTableSpec,
     PropertySpec,
+    SearchRequest,
+    SearchResponse,
     UpsertNode,
     UpsertNodesRequest,
 )
@@ -280,3 +282,125 @@ def test_session_start_resyncs_the_checkout_briefs(graph, tmp_path):
     brief.hook_claude(json.dumps({"hook_event_name": "SessionStart", "session_id": "r", "cwd": str(project / "src")}),
                       config, owner_only=False)
     assert (project / ".grag/brief/INDEX.md").read_text().count("Decision:") == 3
+
+
+def test_a_source_change_after_delivery_warns_once_in_the_same_session(graph):
+    config, cited = graph
+    prompt = "Remind me how the router retry budget and deadline work for slow upstream calls."
+    assert "Two retries" in _hook(config, prompt)
+    assert _hook(config, prompt) == ""  # unchanged: deduplicated
+    cited["retry-budget"].write_text("# retry-budget v2\n")
+    warning = _hook(config, prompt)
+    assert "out of date" in warning and f"`{cited['retry-budget']}`" in warning and "`Decision:retry-budget`" in warning
+    assert "Two retries" not in warning and len(warning) < 400  # the agent already holds the text
+    assert _hook(config, prompt) == ""  # warned once per freshness state
+    # A prompt about something else still carries the warning for a record shown earlier.
+    _hook(config, "How are cache reads and cache writes counted in logical input usage?", session="s3")
+    cited["cache-buckets"].write_text("# cache-buckets v2\n")
+    other = _hook(config, "What's the difference between a list and a tuple in Python?", session="s3")
+    assert "`Decision:cache-buckets`" in other and "out of date" in other
+
+
+def test_old_session_state_keyed_by_revision_alone_still_dedupes(graph, tmp_path):
+    config, _ = graph
+    prompt = "Remind me how the router retry budget and deadline work for slow upstream calls."
+    with GraphClient(config) as client:
+        _, shown = brief.prompt_brief(client, prompt)
+        revision = shown["Decision:retry-budget"].split("#")[0]
+        text, again = brief.prompt_brief(client, prompt, seen={"Decision:retry-budget": revision})
+    assert text == "" and again == {"Decision:retry-budget": revision + "#"}
+
+
+def test_plain_remember_memory_is_listed_and_delivered(graph):
+    config, _ = graph
+    with GraphClient(config) as client:  # what `grag remember "<text>"` creates without --label
+        client.call("define_schema", DefineSchemaRequest(node_tables=[NodeTableSpec(
+            name="Memory", primary_key="id", searchable=True, properties=[PropertySpec(name="text")])]))
+        client.call("upsert_nodes", UpsertNodesRequest(nodes=[UpsertNode(
+            label="Memory", key="5f0c9a1e-0000-4000-8000-000000000001",
+            properties={"text": "Staging deploys need the corp-eu VPN profile loaded first. Otherwise the "
+                                "registry push times out after ten minutes."}, source="grag remember")]))
+    raw = brief.hook_claude(json.dumps({"hook_event_name": "SessionStart", "session_id": "m"}), config, owner_only=False)
+    start = json.loads(raw)["hookSpecificOutput"]["additionalContext"]
+    assert "Staging deploys need the corp-eu VPN profile loaded first." in start
+    assert "5f0c9a1e-0000-4000-8000-000000000001`: 5f0c" not in start  # never the key as its title
+    text = _hook(config, "Which VPN profile do staging deploys need?", session="m")
+    assert text.startswith("Saved project memory") and "## Staging deploys need the corp-eu VPN profile" in text
+
+
+@pytest.mark.parametrize(("lexical", "similarity", "expected"), [
+    (None, {"A": 0.80, "B": 0.60}, ("A", "semantic")),  # a paraphrase the lexical rules missed
+    (None, {"A": 0.80, "B": 0.77}, (None, None)),  # ambiguous: no clear leader
+    (None, {"A": 0.62, "B": 0.40}, (None, None)),  # below the floor
+    ("B", {"A": 0.80, "B": 0.62}, ("A", "semantic")),  # confident semantics outrank shared words
+    ("B", {"A": 0.64, "B": 0.62}, ("B", "lexical")),  # no confident match: the lexical choice stands
+    ("B", {"A": 0.58, "B": 0.55}, (None, None)),  # lexical choice the embedding finds unrelated
+    ("B", {}, ("B", "lexical")),  # embeddings off or the record not yet embedded
+])
+def test_semantic_confidence_gate(lexical, similarity, expected):
+    thresholds = brief.semantic_thresholds("BAAI/bge-small-en-v1.5")
+    assert brief.decide(lexical, similarity, thresholds) == expected
+    assert brief.decide(lexical, similarity, brief.semantic_thresholds("some/uncalibrated-model")) == (
+        lexical, "lexical" if lexical else None)
+
+
+def test_similarity_is_only_reported_on_request(graph):
+    config, _ = graph
+    with GraphClient(config) as client:
+        plain = client.call("search_knowledge", SearchRequest(query="router retry budget", top_k=3))
+        asked = client.call("search_knowledge", SearchRequest(query="router retry budget", top_k=3, similarity=True))
+    assert "similarity" not in plain and "similarity_model" not in plain
+    assert "similarity" in SearchResponse.model_fields and asked.get("similarity") == {}  # FTS-only: no cosine
+
+
+def test_owner_hook_endpoint_matches_the_in_process_hook(graph, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from grag.api.main import create_app
+    from grag.config import database_identity
+
+    config, _ = graph
+    event = {"hook_event_name": "UserPromptSubmit", "session_id": "api", "cwd": ".",
+             "prompt": "Remind me how the router retry budget and deadline work for slow upstream calls."}
+    identity = database_identity(config.db_path)
+    with TestClient(create_app(config)) as http:
+        assert http.post("/api/brief/hook/claude", json=event).status_code == 409  # no identity: not for us
+        assert http.post("/api/brief/hook/claude", json=event, headers={"x-grag-server-id": "0" * 64}).status_code == 409
+        assert http.post("/api/brief/hook/cursor", json=event, headers={"x-grag-server-id": identity}).status_code == 404
+        reply = http.post("/api/brief/hook/claude", json=event, headers={"x-grag-server-id": identity})
+        assert reply.status_code == 200
+        assert "Two retries" in json.loads(reply.text)["hookSpecificOutput"]["additionalContext"]
+        again = http.post("/api/brief/hook/claude", json=event, headers={"x-grag-server-id": identity})
+        assert again.status_code == 200 and again.text == ""  # same session state as the CLI hook
+
+
+def _hook_lite():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("hook_lite", Path(brief.__file__).with_name("hook_lite.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_hook_lite_imports_nothing_from_grag_and_falls_back_without_an_owner(tmp_path, monkeypatch):
+    import ast
+    from pathlib import Path
+
+    source = Path(brief.__file__).with_name("hook_lite.py").read_text()
+    imported = {a.name.split(".")[0] for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Import) for a in n.names}
+    imported |= {n.module.split(".")[0] for n in ast.walk(ast.parse(source)) if isinstance(n, ast.ImportFrom) and n.module}
+    assert imported <= set(__import__("sys").stdlib_module_names)
+    lite = _hook_lite()
+    calls = []
+    monkeypatch.setattr(lite, "_fallback", lambda db, harness, raw: calls.append((db, harness, raw)) or 0)
+    monkeypatch.setattr(lite.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setattr(lite.sys, "stdin", type("S", (), {"buffer": __import__("io").BytesIO(b'{"x": 1}')})())
+    assert lite.main(["--db", str(tmp_path / "m.lbdb"), "claude"]) == 0
+    assert calls == [(str(tmp_path / "m.lbdb"), "claude", b'{"x": 1}')]  # no registration: the full hook
+    identity = __import__("hashlib").sha256(str((tmp_path / "m.lbdb").resolve()).encode()).hexdigest()
+    (tmp_path / ".grag" / "run").mkdir(parents=True)
+    (tmp_path / ".grag" / "run" / f"{identity[:8]}.json").write_text(json.dumps({"host": "127.0.0.1", "port": 9}))
+    monkeypatch.setattr(lite.sys, "stdin", type("S", (), {"buffer": __import__("io").BytesIO(b"{}")})())
+    assert lite.main(["--db", str(tmp_path / "m.lbdb"), "claude"]) == 0 and len(calls) == 2  # owner gone: the full hook

@@ -35,15 +35,30 @@ them has its own grag section.
   the hook starts one in the background (at most once a minute); memory arrives
   from the next prompt on. A hook never blocks a prompt, and never
   creates or opens the database itself.
-- **Selection:** grag searches memory, then a deterministic rule picks at most one
-  note per prompt, or none when nothing clearly matches. Words that just name the
-  checkout don't count. A note already shown in a session is not repeated, and
-  notes are shown again after `/compact` or `/clear`.
+- **Selection:** grag searches memory and picks at most one note per prompt, or none
+  when nothing clearly matches. A deterministic word rule picks notes whose title words
+  the prompt repeats; words that just name the checkout don't count. With local
+  embeddings on (the default `BAAI/bge-small-en-v1.5`), a calibrated similarity check
+  also picks a paraphrased question's note when one note clearly leads, and drops a word
+  match the embedding finds unrelated. Without embeddings, or with a model grag has no
+  calibration for, only the word rule runs (`GRAG_BRIEF_SEMANTIC_MIN` sets a floor for
+  another model). A note already shown in a session is not repeated, and notes are
+  shown again after `/compact` or `/clear`.
+- **Notes saved without a label:** a plain `grag remember "<text>"` saves a `Memory`
+  record. Push lists and delivers those too, titled by their first sentence.
 - **Cursor:** Cursor can't add context to a submitted prompt, so the note arrives
   after the agent's first tool call for that prompt. A prompt answered without any
   tool gets no note.
 - **Freshness:** only files the note cites are checked. A change elsewhere can
-  still make a note stale without a warning.
+  still make a note stale without a warning. When a cited file changes after a note
+  was shown in a session, the next prompt carries a one-line warning naming the note
+  and the file, whatever that prompt is about (the 20 most recently shown notes are
+  rechecked), rather than the whole note again.
+- **Latency:** each prompt runs the hook, about half a second when it starts Python
+  and imports grag. A preview stdlib-only client, `python <site-packages>/grag/hook_lite.py
+  --db <database> claude`, sends the event to the running server in one request
+  instead (about 170 ms in local tests) and falls back to the full hook when no
+  server answers. `init` does not use it yet.
 
 ## Save and correct memory
 

@@ -14,14 +14,19 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import (
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 
 import grag
@@ -363,7 +368,7 @@ def create_app(config: GragConfig) -> FastAPI:
                        else "reopen_required" if runtime and runtime["writer_state"] != "ready" else "ok"),
             "version": grag.__version__,
             "capabilities": {"ingestion_scope": 2, "snapshot_format": 2, "passive_diagnostics": 1, "memory_preset": 1,
-                             "anchor_roots": 1},
+                             "anchor_roots": 1, "brief_hook": 1},
             "database_id": identity,
             "server_id": database_identity(server_target),
             "pid": os.getpid(),
@@ -433,6 +438,30 @@ def create_app(config: GragConfig) -> FastAPI:
     @app.post("/api/query", response_model=QueryResponse)
     def cypher_query(request: Request, req: QueryRequest) -> QueryResponse:
         return resolve(request).cypher_query(req)
+
+    @app.post("/api/brief/hook/{harness}")
+    def brief_hook(request: Request, harness: str, event: dict[str, Any]) -> Response:
+        """Push-delivery hook run in the owner, for the stdlib hook client (grag/hook_lite.py):
+        one local request instead of a Python process importing grag and making four.
+        The body is the harness's hook event; the reply is the hook's stdout, verbatim."""
+        from grag.brief import claude_event
+        from grag.client import GraphClient
+
+        if harness != "claude":
+            return Response(status_code=404)
+        expected = request.headers.get("x-grag-server-id")
+        server_target = config.db_dir if config.db_dir is not None else config.db_path
+        if expected != database_identity(server_target):
+            return Response(status_code=409)  # another graph's server on this port: the client falls back
+        service = resolve(request)
+        client = GraphClient(service.config)
+        client.service = service
+        try:
+            text = claude_event(client, event)
+        except Exception:
+            log.warning("brief hook failed", exc_info=True)
+            text = ""
+        return Response(content=text, media_type="application/json")
 
     @app.post("/api/search", response_model=SearchResponse)
     def search_knowledge(request: Request, req: SearchRequest) -> SearchResponse:

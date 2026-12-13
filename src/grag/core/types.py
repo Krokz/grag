@@ -63,7 +63,14 @@ from datetime import datetime
 from pathlib import PurePath
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 # --- reserved property conventions ---------------------------------------------
 
@@ -369,6 +376,10 @@ class SearchRequest(ReadPolicy):
     labels: list[str] | None = Field(default=None, max_length=64)  # seed tables
     token_budget: int | None = Field(default=None, ge=MIN_RETRIEVAL_BUDGET, le=32_768)
     evidence: EvidenceMode = "current"
+    # Report each returned seed's raw query cosine similarity (vector modality
+    # only) in SearchResponse.similarity. Fused RRF scores are rank-based and
+    # cannot be thresholded; push delivery needs an absolute confidence signal.
+    similarity: bool = False
 
 
 class ScoredNode(BaseModel):
@@ -435,6 +446,20 @@ class SearchResponse(RetrievalMetadata):
     # never proves the label is empty or certifies a claim.
     label_hits: dict[str, int] = Field(default_factory=dict)
     label_hits_omitted: int = 0
+    # Only when SearchRequest.similarity: seed ID -> cosine similarity between the
+    # query and the seed's embedding text. Seeds the vector modality did not
+    # return are absent. Added after measurement, so token estimates exclude it.
+    similarity: dict[str, float] | None = None
+    similarity_model: str | None = None  # the embedding model that produced them
+
+    @model_serializer(mode="wrap")
+    def _omit_unrequested_similarity(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Absent unless requested, so ordinary replies keep their size and budget.
+        data = handler(self)
+        for name in ("similarity", "similarity_model"):
+            if data.get(name) is None:
+                data.pop(name, None)
+        return data
     # Requested labels with no table in this graph, sorted. Distinct from a zero
     # in label_hits: a zero means the label exists but nothing matched, while an
     # unknown label means the scope itself is wrong (typo or wrong database).

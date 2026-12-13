@@ -196,7 +196,7 @@ def search_knowledge(
     )
     subgraph = merge_subgraphs(Subgraph(nodes=[s.node for s in seeds]), expanded)
     # Ordinary reads carry the guard token, so correction needs no Cypher detour.
-    return pack_search_response(
+    response = pack_search_response(
         _with_source_changes(_with_revisions(subgraph)),
         seeds,
         budget,
@@ -213,6 +213,13 @@ def search_knowledge(
         unknown_labels=unknown_labels,
         surface=surface,
     )
+    if req.similarity:
+        cosine: dict[str, float] = {}
+        for scored in vec_list:
+            cosine[scored.node.id] = max(scored.score, cosine.get(scored.node.id, -1.0))
+        response.similarity = {s.node.id: round(cosine[s.node.id], 4) for s in response.seeds if s.node.id in cosine}
+        response.similarity_model = config.embedder.model if config.embedder and vector_status is None else None
+    return response
 
 
 # ---------------------------------------------------------------------------

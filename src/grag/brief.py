@@ -37,16 +37,31 @@ from grag.core.source_anchors import changed_sources
 from grag.core.types import ContextRequest, QueryRequest, SearchRequest, split_node_id
 from grag.memory_view import PROSE_COLUMNS, TITLE_COLUMNS, MemoryListRequest
 
-MEMORY_LABELS = ("Decision", "Insight", "Task", "Question")
+# The memory preset's labels, plus Memory: plain `grag remember` (no --label) writes there,
+# and a saved memory that push never delivers would look like a lost write.
+MEMORY_LABELS = ("Decision", "Insight", "Task", "Question", "Memory")
+TITLE_CHARS = 80
 HOOK_CHAR_LIMIT = 9_000  # Claude Code moves hook context over 10,000 characters to a file
 PROMPT_CHARS = 4_000  # a pasted log must not blow the query or stem budget
 PROMPT_WORDS = 300
 INDEX_LIMIT = 30
 
-# Gate candidate (a), frozen in audits/2026-09-24-push-brief-gate-protocol.md.
+# Gate candidate (a), frozen in audits/2026-09-24-push-brief-gate-protocol.md: lexical rules.
 TOP_K = 3
 MIN_DISTINCT_STEMS = 2
 MAX_RECORDS = 1
+# Semantic confidence, from the owner's embedder (raw query/record cosine), so only
+# when embeddings are on. Calibrated for BAAI/bge-small-en-v1.5 on
+# tests/fixtures/push_brief_calibration.json (python tests/brief_calibration.py):
+# * a candidate clearing the floor and leading the runner-up by SEMANTIC_MARGIN is
+#   chosen, also when the lexical rules missed it (a paraphrase) or chose another;
+# * a lexical choice less similar than SEMANTIC_VETO is dropped (shared words only).
+# Other models have other similarity scales, so a model without a calibrated floor
+# keeps the lexical rules alone; GRAG_BRIEF_SEMANTIC_MIN sets one.
+SEMANTIC_K = 5
+SEMANTIC_MIN = {"BAAI/bge-small-en-v1.5": 0.67}
+SEMANTIC_MARGIN = 0.06
+SEMANTIC_VETO = {"BAAI/bge-small-en-v1.5": 0.60}
 _PROJECT_MARKERS = (".git", "pyproject.toml", "package.json", "go.mod", "Cargo.toml", "setup.py", "pom.xml",
                     "build.gradle")
 _STOPWORDS = frozenset({
@@ -90,8 +105,21 @@ def _first(props: dict[str, Any], names: tuple[str, ...]) -> str | None:
 
 
 def _title(props: dict[str, Any]) -> str:
+    """The record's title, or for a title-less record (a plain `grag remember` Memory) the
+    first sentence of its text, cut at a word near TITLE_CHARS."""
     name = _first(props, TITLE_COLUMNS)
-    return props[name].strip() if name else ""
+    if name:
+        return props[name].strip()
+    prose = _first(props, PROSE_COLUMNS)
+    return _headline(props[prose]) if prose else ""
+
+
+def _headline(text: str) -> str:
+    text = " ".join(text.split())
+    sentence = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0]
+    if len(sentence) <= TITLE_CHARS:
+        return sentence
+    return sentence[:TITLE_CHARS].rsplit(" ", 1)[0].rstrip(",;:") + "…"
 
 
 def _about(props: dict[str, Any]) -> str:
@@ -123,24 +151,61 @@ def _bigrams(stems: list[str], context: set[str]) -> set[tuple[str, str]]:
     return {(a, b) for a, b in pairwise(stems) if a not in context and b not in context}
 
 
+def semantic_thresholds(model: str | None) -> tuple[float, float] | None:
+    """(floor, veto) calibrated for `model`, or None when it has none."""
+    override = os.environ.get("GRAG_BRIEF_SEMANTIC_MIN")
+    if override:
+        with suppress(ValueError):
+            floor = float(override)
+            return floor, floor - 0.07
+    if (model or "") not in SEMANTIC_MIN:
+        return None
+    return SEMANTIC_MIN[model or ""], SEMANTIC_VETO[model or ""]
+
+
+def decide(lexical: str | None, similarity: dict[str, float], thresholds: tuple[float, float] | None,
+           margin: float = SEMANTIC_MARGIN) -> tuple[str | None, str | None]:
+    """The one record to inject and the gate that chose it ("semantic" or "lexical")."""
+    if thresholds is None or not similarity:
+        return lexical, "lexical" if lexical else None
+    floor, veto = thresholds
+    ranked = sorted(similarity.items(), key=lambda kv: (-kv[1], kv[0]))
+    best, score = ranked[0]
+    runner_up = ranked[1][1] if len(ranked) > 1 else -1.0
+    if score >= floor and score - runner_up >= margin:
+        return best, "semantic"
+    if lexical and similarity.get(lexical, -1.0) >= veto:
+        return lexical, "lexical"
+    return None, None
+
+
 def select(client: GraphClient, prompt: str, labels: tuple[str, ...] = MEMORY_LABELS, *,
            cwd: str | None = None) -> tuple[list[dict], list[dict]]:
-    """Records a prompt selects under the frozen gate, plus per-candidate diagnostics.
+    """Records a prompt selects, plus per-candidate diagnostics.
 
-    Candidates are the top search hits among memory labels, read in full. A candidate
-    qualifies with enough prompt stems in its title/scope that no other candidate has,
-    or with a title word pair the prompt repeats and no other title has. Words naming
-    the checkout never count. Only the first qualifying candidate is chosen.
+    Candidates are the top search hits among memory labels, read in full. Two gates:
+
+    * lexical (the frozen gate): among the first TOP_K, a candidate with enough prompt
+      stems in its title/scope that no other candidate has, or with a title word pair the
+      prompt repeats and no other title has. Words naming the checkout never count.
+    * semantic (see decide): the candidate most similar to the prompt, if it clears the
+      model's calibrated floor and leads the runner-up by SEMANTIC_MARGIN, so an ambiguous
+      match injects nothing; a lexical choice the embedding finds dissimilar is dropped.
+
+    At most MAX_RECORDS are chosen either way, so the injection budget is unchanged.
     """
     if len(prompt) > PROMPT_CHARS:  # keep both ends: a request may precede or follow a pasted log
         prompt = prompt[: PROMPT_CHARS // 2] + "\n" + prompt[-(PROMPT_CHARS // 2):]
-    reply = client.call("search_knowledge", SearchRequest(query=prompt, labels=list(labels), hops=0, top_k=TOP_K))
-    ids = [s["node"]["id"] for s in reply.get("seeds", [])][:TOP_K]
+    reply = client.call("search_knowledge", SearchRequest(
+        query=prompt, labels=list(labels), hops=0, top_k=max(TOP_K, SEMANTIC_K), similarity=True))
+    ids = [s["node"]["id"] for s in reply.get("seeds", [])][:max(TOP_K, SEMANTIC_K)]
     if not ids:
         return [], []
+    similarity: dict[str, float] = reply.get("similarity") or {}
     full = client.call("get_context", ContextRequest(node_ids=ids, hops=0, token_budget=32_768))
     by_id = {n["id"]: n for n in full["subgraph"]["nodes"]}
-    seeds = [by_id[i] for i in ids if i in by_id]
+    candidates = [by_id[i] for i in ids if i in by_id]
+    seeds = candidates[:TOP_K]
     prompt_seq: list[str] = []
     seen_words: set[str] = set()
     for word in _words(prompt):  # keep order for word pairs, but bound the unique words sent for stemming
@@ -157,17 +222,25 @@ def select(client: GraphClient, prompt: str, labels: tuple[str, ...] = MEMORY_LA
     prompt_pairs = _bigrams([stems[w] for w in prompt_seq], context_stems)
     about_stems = [{stems[w] for w in words} for words in about_words]
     title_pairs = [_bigrams([stems[w] for w in seq], context_stems) for seq in title_seqs]
-    chosen: list[dict] = []
+    lexical: str | None = None
     diagnostics: list[dict] = []
-    for i, node in enumerate(seeds):
+    for i, node in enumerate(candidates):
+        entry: dict[str, Any] = {"id": node["id"], "rank": i + 1, "similarity": similarity.get(node["id"])}
+        diagnostics.append(entry)
+        if i >= len(seeds):
+            continue
         others = set().union(*(s for j, s in enumerate(about_stems) if j != i))
         other_pairs = set().union(*(p for j, p in enumerate(title_pairs) if j != i))
-        distinct = sorted((about_stems[i] - others) & prompt_stems)
-        pairs = sorted(" ".join(p) for p in (title_pairs[i] - other_pairs) & prompt_pairs)
-        diagnostics.append({"id": node["id"], "rank": i + 1, "distinct": distinct, "pairs": pairs})
-        if (len(distinct) >= MIN_DISTINCT_STEMS or pairs) and len(chosen) < MAX_RECORDS:
-            chosen.append(node)
-    return chosen, diagnostics
+        entry["distinct"] = sorted((about_stems[i] - others) & prompt_stems)
+        entry["pairs"] = sorted(" ".join(p) for p in (title_pairs[i] - other_pairs) & prompt_pairs)
+        if (len(entry["distinct"]) >= MIN_DISTINCT_STEMS or entry["pairs"]) and lexical is None:
+            entry["lexical"] = True
+            lexical = node["id"]
+    picked, gate = decide(lexical, similarity, semantic_thresholds(reply.get("similarity_model")))
+    for entry in diagnostics:
+        if entry["id"] == picked:
+            entry["gate"] = gate
+    return [by_id[picked]] if picked else [], diagnostics  # MAX_RECORDS
 
 
 def _anchors(client: GraphClient, ids: list[str]) -> dict[str, Any]:
@@ -230,28 +303,78 @@ def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
+RECHECK_LIMIT = 20  # records shown earlier in a session whose cited files each prompt rechecks
+
+
+def _delivery_key(revision: str, changed: list[str]) -> str:
+    """What the agent was shown: the record's revision plus which cited files differed then.
+    A session dedupes on this, so a source that changes after delivery is noticed."""
+    return f"{revision}#{hashlib.sha256(json.dumps(sorted(changed)).encode()).hexdigest()[:12] if changed else ''}"
+
+
+def _stale_line(node_id: str, changed: list[str]) -> str:
+    files = ", ".join(f"`{c}`" for c in changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+    return f"- `{node_id}`: cited {files} changed since it was saved; recheck before relying on it."
+
+
 def prompt_brief(client: GraphClient, prompt: str, *, cwd: str | None = None,
                  seen: dict[str, str] | None = None) -> tuple[str, dict[str, str]]:
-    """Live Markdown for the records a prompt selects, skipping ones already shown."""
+    """Live Markdown for the records a prompt selects, skipping ones already shown as they are.
+
+    `seen` maps node IDs shown earlier in this session to their delivery key (revision and
+    cited-file state). A record whose revision is unchanged but whose cited files changed
+    since it was shown gets a one-line warning instead of the whole record again, whether
+    or not this prompt selects it. Returns the text and the delivery keys to remember.
+    """
     chosen, _ = select(client, prompt, cwd=cwd)
-    if seen is not None:
-        chosen = [n for n in chosen if seen.get(n["id"]) != n["properties"].get("_revision")]
-    if not chosen:
+    earlier = [i for i in list(seen or {})[-RECHECK_LIMIT:] if i not in {n["id"] for n in chosen}]
+    if not chosen and not earlier:
         return "", {}
-    anchors = _anchors(client, [n["id"] for n in chosen])
-    checked = _now()
-    parts = [("Saved project memory matching this request (grag). To correct a record, write it back with its "
-              "revision as the guard, as its own shell command: "
-              "`grag remember \"<text>\" --label <Label> --id <key> --expected-revision <revision>` "
-              "(or upsert_nodes with expected_revision).\n")]
+    anchors = _anchors(client, [n["id"] for n in chosen] + earlier)
+    changed = {node_id: changed_sources(anchors.get(node_id)) for node_id in [n["id"] for n in chosen] + earlier}
     shown: dict[str, str] = {}
+    records: list[dict] = []
+    warnings: list[str] = []
     for node in chosen:
+        revision = node["properties"].get("_revision") or ""
+        key = _delivery_key(revision, changed[node["id"]])
+        prior = (seen or {}).get(node["id"])
+        if prior == key:
+            continue
+        if prior is not None and prior.split("#", 1)[0] == revision:
+            shown[node["id"]] = key  # same record, sources changed: the agent has the text already
+            if changed[node["id"]]:
+                warnings.append(_stale_line(node["id"], changed[node["id"]]))
+            continue
+        records.append(node)
+    for node_id in earlier:
+        if node_id not in anchors:
+            continue  # no anchor column, or the record is gone: nothing to recheck
+        prior = (seen or {})[node_id]
+        key = _delivery_key(prior.split("#", 1)[0], changed[node_id])
+        if key != prior:
+            shown[node_id] = key
+            if changed[node_id]:
+                warnings.append(_stale_line(node_id, changed[node_id]))
+    parts: list[str] = []
+    if warnings:
+        parts.append("Saved project memory shown earlier in this session is out of date (grag); "
+                     "checked now, only cited files are checked:\n" + "\n".join(warnings) + "\n")
+    checked = _now()
+    if records:
+        parts.append("Saved project memory matching this request (grag). To correct a record, write it back with its "
+                     "revision as the guard, as its own shell command: "
+                     "`grag remember \"<text>\" --label <Label> --id <key> --expected-revision <revision>` "
+                     "(or upsert_nodes with expected_revision).\n")
+    for node in records:
         text = render_record(node, anchors.get(node["id"]), live=True, checked_at=checked)
         if sum(map(len, parts)) + len(text) > HOOK_CHAR_LIMIT:
             break
         parts.append(text)
-        shown[node["id"]] = node["properties"].get("_revision") or ""
-    return ("\n".join(parts) if shown else ""), shown
+        shown[node["id"]] = _delivery_key(node["properties"].get("_revision") or "", changed[node["id"]])
+    if records and not any(node["id"] in shown for node in records):
+        parts.pop()  # no record fit: drop its header
+    return ("\n".join(parts) if parts else ""), shown
 
 
 def _index_items(client: GraphClient) -> list[dict]:
@@ -275,7 +398,10 @@ def render_index(items: list[dict], *, link: bool) -> str:
     for item in items:
         status = f" [{item['status']}]" if item.get("status") else ""
         name = f"[{item['id']}]({_file_name(item['id'])})" if link else f"`{item['id']}`"
-        lines.append(f"- {name}{status}: {item['title']}")
+        title = item.get("title") or ""
+        if (not title or title == item.get("key")) and item.get("preview"):
+            title = _headline(item["preview"])  # a title-less record lists its key as title
+        lines.append(f"- {name}{status}: {title}")
     if not items:
         lines.append("No saved memory records yet.")
     return "\n".join(lines) + "\n"
@@ -407,27 +533,36 @@ def hook_claude(raw: str, config: GragConfig, *, timeout: float = 5.0, owner_onl
                 return ""
             return json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": STARTING}})
         with GraphClient(config, timeout=timeout) as client:
-            if name == "SessionStart":
-                # A new, cleared or compacted context no longer holds earlier injections.
-                _session_state(str(event.get("session_id", ""))).unlink(missing_ok=True)
-                resync(client, event.get("cwd"))
-                text = session_brief(client)
-            else:
-                state = _session_state(str(event.get("session_id", "")))
-                try:
-                    seen = json.loads(state.read_text())
-                except (OSError, ValueError):
-                    seen = {}
-                text, shown = prompt_brief(client, str(event.get("prompt", "")), cwd=event.get("cwd"), seen=seen)
-                if shown:
-                    state.parent.mkdir(parents=True, exist_ok=True)
-                    seen.update(shown)
-                    state.write_text(json.dumps(seen))
-        if not text:
-            return ""
-        return json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}})
+            return claude_event(client, event)
     except Exception:  # noqa: BLE001 - a memory hook must never block the user's prompt
         return ""
+
+
+def claude_event(client: GraphClient, event: dict) -> str:
+    """The Claude Code hook output for one event, given an open client. Raises on errors;
+    callers fail open. The owner's /api/brief/hook/claude endpoint runs this in-process."""
+    name = event.get("hook_event_name")
+    if name == "SessionStart":
+        # A new, cleared or compacted context no longer holds earlier injections.
+        _session_state(str(event.get("session_id", ""))).unlink(missing_ok=True)
+        resync(client, event.get("cwd"))
+        text = session_brief(client)
+    elif name == "UserPromptSubmit":
+        state = _session_state(str(event.get("session_id", "")))
+        try:
+            seen = json.loads(state.read_text())
+        except (OSError, ValueError):
+            seen = {}
+        text, shown = prompt_brief(client, str(event.get("prompt", "")), cwd=event.get("cwd"), seen=seen)
+        if shown:
+            state.parent.mkdir(parents=True, exist_ok=True)
+            seen.update(shown)
+            state.write_text(json.dumps(seen))
+    else:
+        return ""
+    if not text:
+        return ""
+    return json.dumps({"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}})
 
 
 CURSOR_RULE = f"""---
