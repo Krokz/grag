@@ -48,6 +48,34 @@ These commands use the same database resolution and owner routing as ingestion:
 See the [everyday memory walkthrough](../guides/memory.md#cli-shortcuts) for guarded
 corrections, retry semantics and the difference between retraction and deletion.
 
+### Retries across an upgrade
+
+A receipt written by this version starts with flags naming the encodings it
+keeps distinct (`c:` for create-only provenance) and replays only for the
+identical request. A receipt from an earlier version replays for the same
+command after an upgrade only when the stored receipt and history prove both
+encodings wrote the same values; otherwise the retry is refused with
+`operation_id_conflict`, nothing is written, and the stored receipt is never
+changed. To reconcile a refusal, check whether the earlier write landed with
+`grag inspect Label:key --history`, then use a new `--operation-id` for any
+further change.
+
+Earlier clients chose the default `grag remember` source themselves; this
+version sends it as create-only provenance that never replaces a stored source.
+
+| Earlier receipt (unprefixed) | Outcome recorded in the receipt | Result for the same command without `--source` |
+| --- | --- | --- |
+| main, PR 20 or PR 19 create (`source='grag remember'`) | created | replays |
+| PR 19 update (source omitted) | existed | replays |
+| main or PR 20 update (`source='grag remember'`) of a history-tracked record | existed, history shows the prior source was `grag remember` | replays |
+| main or PR 20 update of an untracked record, or of a tracked record with another prior source | existed | refused: the previous source is unknown or differs |
+| API create with the source omitted | created | refused: this command would have set a source |
+| Any request with an explicit `--source`, or any changed text, key, label, reason, guard or mode | — | identical requests replay; changed ones are refused |
+
+Against an owner process that predates create-only provenance, `remember`
+without `--source` is refused before sending; restart the owner or pass
+`--source`.
+
 
 ## Select a database
 

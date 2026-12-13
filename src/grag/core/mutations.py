@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -200,7 +201,125 @@ def _prepare(
     return nodes, edges, targets, warnings
 
 
-def _receipt(engine: Engine, operation_id: str, digest: str) -> MutationSummary | None:
+# A receipt's digest is prefixed with the request encodings its writer kept
+# distinct: "c" for create-only provenance (and "g" for observed guards, in
+# versions that have it). A digest without a flag was written by an earlier
+# grag; only those receipts are checked against that flag's legacy encoding.
+RECEIPT_FLAGS = "c"
+
+
+def split_receipt_digest(stored: str) -> tuple[str, str]:
+    """Return (flags, digest) for a stored receipt digest."""
+    flags, _, digest = stored.rpartition(":")
+    return flags, digest
+RECONCILE_HINT = (
+    "Retry an ambiguous result with exactly the original request and operation_id. "
+    "If the original cannot be reproduced (for example, another grag version sent it), "
+    "check whether that write landed with 'grag inspect <id> --history' "
+    "(get_context with history=true), then use a new operation_id for any further change."
+)
+
+
+def _operation_conflict(operation_id: str, detail: str | None = None) -> ConflictError:
+    message = f"operation_id {operation_id!r} was already used with a different request"
+    return ConflictError(
+        f"{message}; {detail}" if detail else message,
+        code="operation_id_conflict",
+        hint=RECONCILE_HINT,
+    )
+
+
+def _history_before(engine: Engine, identity: str, revision: str) -> list[dict[str, Any]]:
+    """History metadata recorded immediately before each entry whose result is `revision`."""
+    from grag.core.evidence import HISTORY_TABLE
+
+    if HISTORY_TABLE not in _table_index(engine):
+        return []
+    rows = engine.execute(
+        f"MATCH (h:{HISTORY_TABLE}) WHERE h.node_id = $node RETURN h.sequence, h.metadata",
+        {"node": identity},
+    ).rows
+    by_seq = {int(seq): json.loads(meta) for seq, meta in rows}
+    return [by_seq[seq - 1] for seq in sorted(by_seq)
+            if seq >= 1 and seq - 1 in by_seq and by_seq[seq].get("revision") == revision]
+
+
+def _source_forms(
+    node: UpsertNode, disposition: str | None, prior_sources: list[str | None]
+) -> list[tuple[UpsertNode, str | None, str]]:
+    """Earlier encodings of create-only provenance, with why each is (not) equivalent.
+
+    Clients before create_source resolved the default themselves. main and
+    PR 20 always sent the CLI default as an explicit source; PR 19 sent it only
+    when its pre-check found no record and omitted it otherwise. Each form
+    writes the same values as this request only under one stored outcome:
+    the explicit form when the write created the node, or when tracked history
+    shows the node already had that source; the omitted form when the node
+    already existed. Returns (node, refusal or None, description).
+    """
+    if node.create_source is None or node.source is not None:
+        return []
+    unknown = "the receipt does not record whether the write created the node"
+    explicit_ok = disposition == "created" or (
+        disposition in ("recorded", "not_recorded") and bool(prior_sources)
+        and all(source == node.create_source for source in prior_sources))
+    omitted = node.model_copy(update={"create_source": None})
+    explicit = node.model_copy(update={"source": node.create_source, "create_source": None})
+    return [
+        (explicit,
+         None if explicit_ok else unknown if disposition is None else (
+             f"an earlier grag set source {node.create_source!r} on an existing node whose previous "
+             "source is not recorded in history; this request would leave that source unchanged"),
+         "client-resolved create provenance"),
+        (omitted,
+         None if disposition in ("recorded", "not_recorded") else unknown if disposition is None else (
+             f"an earlier grag created the node without a source; this request would have "
+             f"recorded {node.create_source!r}"),
+         "provenance omitted for an existing node"),
+    ]
+
+
+def _legacy_equivalent(
+    engine: Engine, req: UpsertNodesRequest | UpsertEdgesRequest, stored: str, summary: MutationSummary,
+    flags: str = "",
+) -> str | None:
+    """Name the earlier encoding of this same write, when durable evidence proves it.
+
+    Only receipts of single-node requests whose writer did not flag
+    create-only provenance ("c") qualify. A candidate needs an exact digest match
+    and a stored outcome under which both encodings write the same values;
+    a digest match whose outcome differs is refused with the reason, so the
+    caller can reconcile. Nothing is read from current state and the stored
+    receipt is never rewritten.
+    """
+    if not isinstance(req, UpsertNodesRequest) or len(req.nodes) != 1 or "c" in flags:
+        return None
+    node = req.nodes[0]
+    identities = list(summary.history) or list(summary.revisions)
+    if len(identities) != 1:
+        return None
+    identity = identities[0]
+    disposition = summary.history.get(identity)
+    revision = summary.revisions.get(identity)
+    prior = _history_before(engine, identity, revision) if revision else []
+    prior_sources = [entry.get("source") for entry in prior]
+    for candidate, refusal, description in _source_forms(node, disposition, prior_sources):
+        legacy = req.model_copy(update={"nodes": [candidate]})
+        if request_digest(legacy) == stored:
+            if refusal is not None:
+                revision = next(iter(summary.revisions.values()), None)
+                landed = f" That write is committed (revision {revision})." if revision else ""
+                raise _operation_conflict(req.operation_id or "", refusal + "." + landed)
+            return description
+    return None
+
+
+def _receipt(
+    engine: Engine,
+    operation_id: str,
+    digest: str,
+    req: UpsertNodesRequest | UpsertEdgesRequest | None = None,
+) -> MutationSummary | None:
     if OPERATIONS_TABLE not in _table_index(engine):
         return None
     rows = engine.execute(
@@ -209,15 +328,18 @@ def _receipt(engine: Engine, operation_id: str, digest: str) -> MutationSummary 
     ).rows
     if not rows:
         return None
-    if rows[0][0] != digest:
-        raise ConflictError(
-            f"operation_id {operation_id!r} was already used with a different request",
-            code="operation_id_conflict",
-            hint="Retry an ambiguous result with exactly the original request and operation_id. Use a new ID for a different intended write.",
-        )
-    return MutationSummary.model_validate_json(rows[0][1]).model_copy(
-        update={"replayed": True}
-    )
+    flags, stored = split_receipt_digest(rows[0][0])
+    summary = MutationSummary.model_validate_json(rows[0][1])
+    if stored == digest:
+        return summary.model_copy(update={"replayed": True})
+    legacy = _legacy_equivalent(engine, req, stored, summary, flags) if req is not None else None
+    if legacy is None:
+        raise _operation_conflict(operation_id)
+    return summary.model_copy(update={
+        "replayed": True,
+        "warnings": [*summary.warnings,
+                     f"Replayed a receipt written by an earlier grag ({legacy}); the stored receipt is unchanged."],
+    })
 
 
 def _resolve_create_source(engine: Engine, nodes: list[UpsertNode]) -> list[UpsertNode]:
@@ -240,6 +362,35 @@ def _resolve_create_source(engine: Engine, nodes: list[UpsertNode]) -> list[Upse
     return resolved
 
 
+def request_digest(req: UpsertNodesRequest | UpsertEdgesRequest) -> str:
+    """Retry identity for a mutation request: everything the caller intends.
+
+    An unset create_source is omitted, so receipts from before it keep replaying.
+    """
+    try:
+        payload = req.model_dump(mode="json", exclude={"operation_id", "anchor_roots"})
+        if isinstance(req, UpsertNodesRequest):
+            for node, item in zip(req.nodes, payload["nodes"], strict=True):
+                if node.evidence is None:
+                    item.pop("evidence")  # preserve pre-M19 receipt digests
+                else:
+                    item["evidence"] = node.evidence.model_dump(mode="json", exclude_unset=True)
+                if item.get("create_source") is None:
+                    item.pop("create_source", None)  # preserve existing receipt digests
+        encoded = canonical_json(
+            {
+                "contract": "grag-upsert-v1",
+                "kind": type(req).__name__,
+                "request": payload,
+            }
+        )
+    except (ValueError, TypeError) as exc:
+        raise SchemaError(
+            f"Retryable mutation must contain finite JSON values: {exc}"
+        ) from exc
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 def apply_mutation(
     engine: Engine, config: GragConfig, req: UpsertNodesRequest | UpsertEdgesRequest
 ) -> MutationSummary:
@@ -254,29 +405,8 @@ def apply_mutation(
                 )
         digest = None
         if req.operation_id:
-            try:
-                payload = req.model_dump(mode="json", exclude={"operation_id", "anchor_roots"})
-                if isinstance(req, UpsertNodesRequest):
-                    for node, item in zip(req.nodes, payload["nodes"], strict=True):
-                        if node.evidence is None:
-                            item.pop("evidence")  # preserve pre-M19 receipt digests
-                        else:
-                            item["evidence"] = node.evidence.model_dump(mode="json", exclude_unset=True)
-                        if item.get("create_source") is None:
-                            item.pop("create_source", None)  # preserve existing receipt digests
-                encoded = canonical_json(
-                    {
-                        "contract": "grag-upsert-v1",
-                        "kind": type(req).__name__,
-                        "request": payload,
-                    }
-                )
-            except (ValueError, TypeError) as exc:
-                raise SchemaError(
-                    f"Retryable mutation must contain finite JSON values: {exc}"
-                ) from exc
-            digest = hashlib.sha256(encoded.encode()).hexdigest()
-            previous = _receipt(engine, req.operation_id, digest)
+            digest = request_digest(req)
+            previous = _receipt(engine, req.operation_id, digest, req)
             if previous is not None:
                 return previous
         if isinstance(req, UpsertNodesRequest) and any(node.create_source is not None for node in req.nodes):
@@ -378,7 +508,7 @@ def apply_mutation(
                     f"CREATE (o:{OPERATIONS_TABLE} {{id: $id, digest: $digest, result: $result}})",
                     {
                         "id": req.operation_id,
-                        "digest": digest,
+                        "digest": f"{RECEIPT_FLAGS}:{digest}",
                         "result": summary.model_dump_json(),
                     },
                 )
