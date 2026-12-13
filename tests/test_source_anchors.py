@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from grag.core.mutate import define_schema, upsert_nodes
 from grag.core.source_anchors import anchor_sources, changed_sources, cited_paths
@@ -39,6 +40,18 @@ def test_anchor_and_change_detection(tmp_path):
     cited.unlink()
     assert changed_sources(encoded) == ["src/usage.py (missing)"]
     assert anchor_sources("discussion only, no files", [str(root)]) is None
+
+
+def test_a_rewrite_that_keeps_size_and_mtime_is_still_detected(tmp_path):
+    # Windows advances mtimes about every 15 ms, so a quick rewrite can keep them.
+    cited = tmp_path / "usage.py"
+    cited.write_text("TOTAL = 1\n")
+    before = cited.stat()
+    encoded = anchor_sources(f"{cited}", [str(tmp_path)])
+    assert changed_sources(encoded) == []
+    cited.write_text("TOTAL = 2\n")
+    os.utime(cited, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert changed_sources(encoded) == [str(cited)]
 
 
 def _setup(engine):

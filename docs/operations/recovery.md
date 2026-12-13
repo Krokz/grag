@@ -113,6 +113,11 @@ types. Keep the original database if its omitted state matters.
 
 ## Recover a database that cannot open
 
+A running server checkpoints its WAL into the database file a few seconds after writes go
+quiet (`GRAG_CHECKPOINT_IDLE_S`), so after a crash only the last few seconds
+of writes need replay. On LadybugDB 0.20.x a WAL holding embedding writes cannot be
+replayed at all, so a crash inside that window still needs the steps below.
+
 Stop every process using the database and pause any supervisor that would restart
 it. Run `grag --db /path/to/knowledge.lbdb recover`. The command first locks and
 copies the database, WAL, and existing shadow/checkpoint sidecars into a
@@ -134,6 +139,32 @@ backup before pointing the server/client at that path. Keep the bundle, includin
 failed attempts. `grag reindex` can rebuild embeddings once a database opens; it
 cannot fix a failed open. The deprecated `GRAG_WAL_AUTO_RECOVER=1` no longer enables
 in-place lossy recovery, including in supervised deployments.
+
+## Storage upgrade
+
+The first writable open by LadybugDB 0.22 upgrades an older database to storage
+version 49 for good, whether a server, an offline `grag export` or another CLI
+command opens it. grag first preserves the original files in
+`<database>.pre-storage-v49-<timestamp>-<id>/`: `database.lbdb`, any sidecars
+and a `manifest.json` with their checksums. If that copy fails, grag reports a
+configuration error and leaves the database unopened. To roll back, stop grag and
+copy the preserved files back under the original name, then use the older grag
+release.
+
+On the same open grag rebuilds each full-text index once (LadybugDB/ladybug#1092).
+If the FTS extension cannot load, the rebuild waits for a later open; run
+`grag doctor --prepare` while online. An interrupted rebuild resumes on the next
+open.
+
+`index_stale` means an index built by LadybugDB 0.20.x still holds a non-ASCII
+string. Open the database once for writes, with read-only clients stopped, to
+rebuild its full-text indexes. A table whose STRING primary keys contain
+non-ASCII characters needs a new database:
+
+```sh
+grag --db /path/to/graph.lbdb export -o graph.jsonl
+grag --db /path/to/rebuilt.lbdb import graph.jsonl
+```
 
 ## Inconsistent full-text index
 

@@ -409,8 +409,8 @@ a useful vector excluded from that shortlist.
 
 Full-precision (`fp32`) retrieval uses an exact cosine scan, also O(rows × dimensions),
 with full records fetched only for the shortlist. Native HNSW acceleration remains
-disabled after the LadybugDB 0.20.2 indexed-embedding crash. The 0.20.3 engine
-includes upstream index fixes; grag retains exact cosine and its existing safety
+disabled after the LadybugDB 0.20.2 indexed-embedding crash. Later engines
+include upstream index fixes; grag retains exact cosine and its existing safety
 policy while broader acceleration validation remains separate. On writable open,
 grag removes its legacy `grag_vec__*`
 indexes, checkpoints and reopens before serving; graph data and stored vectors

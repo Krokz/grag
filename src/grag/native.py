@@ -77,7 +77,43 @@ def configure_query_timeout(connection: Any, milliseconds: int) -> None:
                                  hint="Restart with grag's supported Ladybug runtime; the requested execution bound was not installed.") from exc
 
 
+def check_backend() -> None:
+    """Refuse the C-API backend on a runtime whose wrapper is unverified.
+
+    grag's wheels use ladybug's bundled pybind backend; the C-API backend loads
+    only when LBUG_PYTHON_BACKEND=capi forces it or the pybind module cannot
+    import. Check before any native call: LadybugDB 0.22.x's wrapper declares
+    lbug_system_config without two fields its library added, so the struct
+    returned by value overruns the wrapper's copy and creating a database
+    segfaults, too early for configure_query_timeout's check.
+    """
+    runtime = version("ladybug")
+    if runtime in _VERIFIED_CAPI_VERSIONS:
+        return
+    choice = os.environ.get("LBUG_PYTHON_BACKEND", "auto").strip().lower()
+    if choice == "pybind":
+        return
+    if choice != "capi":
+        from ladybug._backend import get_pybind_module
+
+        if get_pybind_module() is not None:
+            return
+    raise ConfigurationError(
+        f"Ladybug {runtime}'s C-API backend is unverified and can crash opening a database",
+        hint="Use the bundled pybind backend: unset LBUG_PYTHON_BACKEND=capi. If ladybug._lbug cannot "
+        "import, repair that instead: reinstall the gragdb wheel (Windows bundles OpenSSL 3) or "
+        "install OpenSSL 3 (macOS: brew install openssl@3), then run grag doctor.",
+    )
+
+
 def prepare_native_runtime() -> None:
+    # Windows' pybind module imports only after its OpenSSL DLLs load, and
+    # ladybug caches that import, so the backend check must come second.
+    _load_windows_runtime()
+    check_backend()
+
+
+def _load_windows_runtime() -> None:
     if os.name != "nt":
         return
     with _LOCK:

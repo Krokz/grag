@@ -1,0 +1,37 @@
+name: Feature request
+description: Suggest a change or a new capability.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: What grag could do instead. Commands, tool calls or output examples help.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use now, or other approaches you thought about.
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - CLI
+        - MCP tools
+        - REST API
+        - Web UI
+        - Code or document ingestion
+        - Search and retrieval
+        - Memory records and evidence
+        - Documentation

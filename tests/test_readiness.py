@@ -96,6 +96,60 @@ def test_extension_install_failure_retains_first_cause(monkeypatch):
     assert "~/.lbdb/extension" in error.value.hint
 
 
+def _preload_with(monkeypatch, *, cached, indexes, install_fails=False):
+    calls = []
+
+    def run(self, conn, cypher, params, **kwargs):
+        calls.append(cypher)
+        if cypher.startswith("LOAD EXTENSION") and cypher.split()[-1] not in cached:
+            raise CypherError("extension not cached")
+        if cypher.startswith("INSTALL"):
+            if install_fails:
+                raise CypherError("offline")
+            cached.add(cypher.split()[-1])
+        if cypher.startswith("CALL SHOW_INDEXES"):
+            return SimpleNamespace(as_dicts=lambda: [{"index_type": kind} for kind in indexes])
+        return SimpleNamespace(rows=[])
+
+    monkeypatch.setattr(Engine, "_run", run)
+    engine = Engine.__new__(Engine)
+    engine._write_conn = object()
+    engine._preload_extensions()
+    return calls
+
+
+def test_preload_installs_only_extensions_existing_indexes_need(monkeypatch):
+    # A minor LadybugDB upgrade starts an empty extension cache directory.
+    calls = _preload_with(monkeypatch, cached=set(), indexes=["HASH", "FTS"])
+    assert calls == ["LOAD EXTENSION FTS", "CALL SHOW_INDEXES() RETURN *", "INSTALL FTS",
+                     "LOAD EXTENSION FTS", "LOAD EXTENSION VECTOR"]
+
+
+def test_preload_never_installs_without_an_index_or_with_a_cached_copy(monkeypatch):
+    assert _preload_with(monkeypatch, cached=set(), indexes=["HASH"]) == [
+        "LOAD EXTENSION FTS", "CALL SHOW_INDEXES() RETURN *", "LOAD EXTENSION VECTOR"]
+    assert _preload_with(monkeypatch, cached={"FTS", "VECTOR"}, indexes=["FTS", "HNSW"]) == [
+        "LOAD EXTENSION FTS", "LOAD EXTENSION VECTOR"]
+
+
+def test_preload_offline_install_failure_is_logged_not_raised(monkeypatch, caplog):
+    calls = _preload_with(monkeypatch, cached=set(), indexes=["HNSW"], install_fails=True)
+    assert calls[-2:] == ["LOAD EXTENSION VECTOR", "INSTALL VECTOR"]
+    assert "grag doctor --prepare" in caplog.text
+
+
+def test_unloaded_index_extension_error_names_the_repair(engine, monkeypatch):
+    def execute(query, parameters=None):
+        raise RuntimeError("Binder exception: Trying to insert into an index on table Note "
+                           "but its extension is not loaded.")
+
+    monkeypatch.setattr(engine._write_conn, "execute", execute)
+    with pytest.raises(CypherError) as error:
+        engine.execute_write("CREATE (:Note {id: 'x'})")
+    assert "grag doctor --prepare" in error.value.hint
+    assert "syntax" not in error.value.hint
+
+
 def test_cached_extension_never_installs(monkeypatch):
     calls = []
     monkeypatch.setattr(Engine, "execute_write", lambda self, query: calls.append(query))
@@ -230,8 +284,8 @@ def test_windows_loader_uses_only_owned_dlls_and_keeps_handles(tmp_path, monkeyp
         calls.append((path, kwargs))
         return object()
     monkeypatch.setattr(native.ctypes, "WinDLL", load, raising=False)
-    native.prepare_native_runtime()
-    native.prepare_native_runtime()
+    native._load_windows_runtime()
+    native._load_windows_runtime()
     assert [Path(path) for path, _ in calls] == [tmp_path / name for name in native._DLLS]
     assert all(options == {"winmode": 0x900} for _, options in calls)
     assert len(native._HANDLES) == 2

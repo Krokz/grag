@@ -250,6 +250,7 @@ Engine(GragConfig(db_path=sys.argv[1], buffer_pool_size=128*1024**2))
 @pytest.mark.parametrize("error", [
     "Corrupted wal file. Read out invalid WAL record type.",
     "Runtime exception: Trying to a create a vector with ANY type. This should not happen. Data type is expected to be resolved during binding.",
+    "Runtime exception: Reading past the end of the file /db dir/graph.lbdb.wal with size 24888 at offset 24888",
 ])
 def test_normal_open_never_prompts_or_selects_lossy_replay(cfg, monkeypatch, auto_recover, error):
     import grag.core.engine as module
@@ -275,6 +276,7 @@ def test_normal_open_never_prompts_or_selects_lossy_replay(cfg, monkeypatch, aut
 @pytest.mark.parametrize("error", [
     "Could not set lock on /wal/replay.lbdb", "Permission denied: /wal/replay.lbdb",
     "Checksum failed on /walter/database.lbdb", "Cannot open unrelated file",
+    "Runtime exception: Reading past the end of the file /wal/graph.lbdb with size 10 at offset 10",
 ])
 def test_unrelated_errors_do_not_enable_partial_replay(error):
     assert not recovery.is_replay_error(error)

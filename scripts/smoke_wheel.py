@@ -10,7 +10,6 @@ The subsequent timeout gate installs pytest and a verified C-API test fixture.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -19,7 +18,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import venv
 import zipfile
 from pathlib import Path
@@ -60,10 +58,12 @@ print('wheel: native write/reopen/query, UI asset, real stdio MCP handshake/read
 
 
 def timeout_gate(python: Path, root: Path, env: dict[str, str]) -> None:
-    """Exercise the installed wheel, including Windows' real C-API fallback.
+    """Exercise the installed wheel's native deadlines and its C-API refusal.
 
     pytest is installed only after the ordinary clean-install probes pass.
-    The shared library is a verified test fixture, never a shipped dependency.
+    Ladybug 0.22.x's C-API wrapper crashes creating a database (its
+    lbug_system_config lacks two fields the library added), so grag refuses
+    that backend before any native call; prove the refusal is a clean error.
     """
     checks = root / "timeout-tests"
     checks.mkdir()
@@ -71,28 +71,19 @@ def timeout_gate(python: Path, root: Path, env: dict[str, str]) -> None:
                  "test_evidence_lifecycle.py", "test_vectors.py", "test_native_fts.py"):
         shutil.copyfile(ROOT / "tests" / name, checks / name)
     subprocess.run([str(python), "-m", "pip", "install", "pytest>=8.0"], check=True, cwd=root, env=env)
-    backends = ["pybind"]
-    if os.name == "nt":
-        url = "https://github.com/LadybugDB/ladybug/releases/download/v0.20.3/liblbug-windows-x86_64.zip"
-        with urllib.request.urlopen(url, timeout=120) as response:
-            data = response.read()
-        assert hashlib.sha256(data).hexdigest() == "723ab361d12dc6d79cb57f58d6a34456006c98065cb5036c5b0f446fe768d83d"
-        archive = root / "capi.zip"
-        archive.write_bytes(data)
-        with zipfile.ZipFile(archive) as contents:
-            candidates = [name for name in contents.namelist() if Path(name).name in {"lbug_shared.dll", "lbug.dll"}]
-            assert len(candidates) == 1, candidates
-            library = root / Path(candidates[0]).name
-            library.write_bytes(contents.read(candidates[0]))
-        env = {**env, "LBUG_C_API_LIB_PATH": str(library)}
-        backends.append("capi")
-    for backend in backends:
-        # test_vectors supplies FakeEmbedder to the four codec cases. Its remote
-        # provider tests require an optional extra, absent from this clean wheel.
-        subprocess.run([str(python), "-m", "pytest", "-q", str(checks),
-                        "--ignore", str(checks / "test_vectors.py")], check=True, cwd=root,
-                       env={**env, "LBUG_PYTHON_BACKEND": backend}, timeout=300)
-        print(f"wheel: {backend} native deadlines, commit, rollback, receipt replay and strict reopen passed")
+    # test_vectors supplies FakeEmbedder to the four codec cases. Its remote
+    # provider tests require an optional extra, absent from this clean wheel.
+    subprocess.run([str(python), "-m", "pytest", "-q", str(checks),
+                    "--ignore", str(checks / "test_vectors.py")], check=True, cwd=root,
+                   env={**env, "LBUG_PYTHON_BACKEND": "pybind"}, timeout=300)
+    print("wheel: pybind native deadlines, commit, rollback, receipt replay and strict reopen passed")
+    refused = subprocess.run(
+        [str(python), "-c", ("from grag.config import GragConfig\nfrom grag.core.engine import Engine\n"
+                             f"Engine(GragConfig(db_path={str(root / 'capi.lbdb')!r}))")],
+        capture_output=True, text=True, cwd=root, env={**env, "LBUG_PYTHON_BACKEND": "capi"}, timeout=120)
+    assert refused.returncode == 1 and "C-API backend is unverified" in refused.stderr, refused
+    assert not (root / "capi.lbdb").exists()
+    print("wheel: unverified C-API backend refused before opening")
 
 
 def main() -> None:

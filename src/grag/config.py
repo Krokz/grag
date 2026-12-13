@@ -96,6 +96,13 @@ class GragConfig(BaseModel):
     # Cooperative native execution limit; 0 disables it. Transaction completion
     # is allowed to finish independently so an interrupt cannot mask a commit.
     statement_timeout_ms: int = Field(default=30_000, ge=0, le=2_147_483_647, strict=True)
+    # A writable file database checkpoints its WAL once writes have been quiet
+    # this long, and at least every 30 s of continuous writes, so a crash only
+    # replays a short WAL tail. 0 leaves checkpoints to close() and LadybugDB.
+    checkpoint_idle_s: float = Field(default=2.0, ge=0)
+    # LadybugDB also checkpoints at commit once the WAL reaches this many
+    # bytes (native default 16 MiB). 0 keeps the native default.
+    wal_checkpoint_bytes: int = Field(default=1024 * 1024, ge=0)
     # Per-label diversity cap: max seeds a single label may occupy in the fused
     # top_k before promoting other labels. Prevents one large table (e.g. code
     # Functions) from crowding out others. Set <= 0 to disable.
@@ -167,6 +174,10 @@ class GragConfig(BaseModel):
             cfg.db_dir = Path(d)
         if mb := os.environ.get("GRAG_BUFFER_POOL_MB"):
             cfg.buffer_pool_size = int(mb) * 1024 * 1024
+        if idle := os.environ.get("GRAG_CHECKPOINT_IDLE_S"):
+            cfg.checkpoint_idle_s = max(0.0, float(idle))
+        if wal_mb := os.environ.get("GRAG_WAL_CHECKPOINT_MB"):
+            cfg.wal_checkpoint_bytes = max(0, int(float(wal_mb) * 1024 * 1024))
         if codec := os.environ.get("GRAG_VECTOR_CODEC"):
             cfg.vector_codec = codec  # type: ignore[assignment]
         if budget := os.environ.get("GRAG_TOKEN_BUDGET"):

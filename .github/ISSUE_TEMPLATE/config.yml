@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or idea to discuss
+    url: https://github.com/Krokz/grag/discussions
+    about: Ask how to use grag or talk through an idea before opening an issue.
+  - name: Security vulnerability
+    url: https://github.com/Krokz/grag/security/advisories/new
+    about: Report it privately. Don't open a public issue.
+  - name: Documentation
+    url: https://krokz.github.io/grag/
+    about: Guides and reference for installing and using grag.

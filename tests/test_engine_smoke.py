@@ -97,7 +97,7 @@ def test_write_fails_closed_without_cache_internals(engine: Engine, attribute: s
     """Legacy runtimes (no plan-cache kill switch) must refuse to write when
     the private eviction internals are missing rather than corrupt data."""
     engine.execute_write("CREATE NODE TABLE SafeWrite(id STRING PRIMARY KEY)")
-    engine.plan_cache_disabled = False  # simulate a pre-0.20.2 runtime
+    engine.plan_cache_safe = False  # simulate a pre-0.20.2 runtime
     conn = engine._write_conn
     original = getattr(conn, attribute)
     setattr(conn, attribute, None)
@@ -111,7 +111,7 @@ def test_write_fails_closed_without_cache_internals(engine: Engine, attribute: s
         setattr(conn, attribute, original)
 
     assert "refusing the query" in captured.value.message
-    assert "ladybug==0.20.3" in (captured.value.hint or "")
+    assert "ladybug==0.22.3" in (captured.value.hint or "")
     assert engine.execute("MATCH (n:SafeWrite) RETURN count(n)").rows == [[0]]
 
 
@@ -271,19 +271,30 @@ def test_version_tuple_parsing():
     assert _version_tuple("99.0.0") > _version_tuple("0.3.7")
 
 
-# --- plan-cache kill switch (LadybugDB >= 0.20.2) ----------------------------------
+# --- plan cache: trusted from LadybugDB 0.22.0, kill switch from 0.20.2 -------------
 
 
-def test_plan_cache_disabled_on_every_connection(engine: Engine):
-    """The engine turns the cached-plan fast path off (the upstream fix for the
-    #877 family) on the write connection and every pooled reader, so no
-    private-internals eviction is needed for correctness."""
-    assert engine.plan_cache_disabled is True
+def test_plan_cache_is_safe_on_every_connection(engine: Engine):
+    """From 0.22.0 the cached-plan fast path stays on; before that the engine
+    turns it off (the upstream fix for the #877 family) on the write
+    connection and every pooled reader. Either way no private-internals
+    eviction is needed for correctness."""
+    trusted = engine._plan_cache_trusted()
+    assert engine.plan_cache_safe is True
+    assert engine.runtime_info()["plan_cache"] == ("on" if trusted else "off")
     for conn in (engine._write_conn, engine._borrow_reader()):
         res = engine._run(
             conn, "CALL current_setting('enable_cached_prepared_statement') RETURN *", None
         )
-        assert str(res.rows[0][0]).lower() == "none"
+        assert str(res.rows[0][0]).lower() == ("both" if trusted else "none")
+
+
+def test_plan_cache_trust_follows_the_runtime_version(monkeypatch):
+    import importlib.metadata
+
+    for runtime, trusted in (("0.20.3", False), ("0.21.2", False), ("0.22.0", True), ("0.23.1", True)):
+        monkeypatch.setattr(importlib.metadata, "version", lambda package, runtime=runtime: runtime)
+        assert Engine._plan_cache_trusted() is trusted
 
 
 def test_prepared_memo_stays_bounded(engine: Engine):

@@ -53,6 +53,20 @@ class IndexConsistencyError(GragError):
         )
 
 
+class StaleIndexError(GragError):
+    """An index LadybugDB 0.20.x built places non-ASCII strings under the old hash."""
+    code = "index_stale"
+
+    def __init__(self, message: str):
+        super().__init__(
+            message,
+            hint="This database's indexes were built by LadybugDB 0.20.x (LadybugDB#1092). Open it once "
+            "for writes with this grag (stop read-only clients first) to rebuild its full-text indexes. "
+            "A table whose STRING primary keys contain non-ASCII characters cannot be rebuilt in place: "
+            "grag export, then grag import into a new --db file. Keep the original database.",
+        )
+
+
 class QueryInterruptedError(GragError):
     """Native execution was interrupted (including a cooperative deadline)."""
     code = "query_interrupted"

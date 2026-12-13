@@ -40,6 +40,8 @@ the opposite selector inherited from the environment, so `--db` overrides
 | `GRAG_DB_DIR` | Directory path | unset | Enables multi-database mode: short database names resolve to `<dir>/<name>.lbdb`. Overridden by global CLI option `--db-dir`. |
 | `GRAG_BUFFER_POOL_MB` | Integer MiB | `256` | LadybugDB buffer-pool memory. Raise it for large imports/index builds; lower it to reduce resident-memory pressure. This is not the database file size. |
 | `GRAG_STATEMENT_TIMEOUT_MS` | Integer 0–2147483647 | `30000` | Cooperative native execution limit per ordinary statement, in milliseconds. `0` disables it. Commit, rollback and checkpoint always finish without this deadline. Set it on the owning server and restart; another client's environment does not reconfigure a running owner. |
+| `GRAG_CHECKPOINT_IDLE_S` | Seconds, float ≥ 0 | `2` | A writable database checkpoints its WAL once writes have been quiet this long, and at least every 30 s of continuous writes, so a crash only replays the last few seconds of writes. `0` leaves checkpoints to shutdown and LadybugDB's size threshold (`GRAG_WAL_CHECKPOINT_MB`). Set it on the owning server and restart. |
+| `GRAG_WAL_CHECKPOINT_MB` | Number of MiB ≥ 0 | `1` | LadybugDB also checkpoints at commit once the WAL reaches this size, which bounds the WAL during long write bursts. `0` keeps LadybugDB's 16 MiB default. |
 | `GRAG_WAL_AUTO_RECOVER` | `1`/`0` | `0` | Deprecated compatibility setting; no longer enables lossy recovery on startup. Use offline `grag --db <file> recover`, optionally with explicit `--allow-data-loss`. |
 
 ### Retrieval and freshness
@@ -130,9 +132,9 @@ environment configuration rejects invalid integers before opening the database.
 `grag doctor` reports the actual Ladybug backend and tests the selected local timeout.
 The owning server's `/api/health` reports its `engine.backend`, version, effective
 `statement_timeout_ms`, `completion_timeout_ms` and `writer_state`. Recreate a Python
-Engine to apply configuration changes. Both pybind and Ladybug 0.20.3 (the pin in grag 0.10.0)
-C-API backend use native limits; grag disables that version's erroneous Python
-10 ms watchdog and synthetic range-query interrupt on its own connections only.
+Engine to apply configuration changes. The pybind backend uses native limits. grag
+refuses LadybugDB 0.22.x's C-API backend, which crashes when it creates a database
+(see [engine compatibility](../installation.md#engine-compatibility)).
 
 
 
