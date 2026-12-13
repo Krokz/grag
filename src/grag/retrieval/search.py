@@ -38,6 +38,7 @@ from grag.retrieval.packing import (
     pack_search_response,
     retrieval_budget,
 )
+from grag.retrieval.trace import Recorder
 from grag.retrieval.vectors import (
     _ensure_extension,
     _ident,
@@ -101,6 +102,8 @@ def search_knowledge(
 ) -> SearchResponse:
     top_k = max(1, req.top_k)
     now = dt.datetime.now(dt.timezone.utc)
+    trace = Recorder(req.query, top_k=top_k, hops=req.hops, token_budget=req.token_budget,
+                     labels=req.labels, evidence=req.evidence, surface=surface)
     excluded: set[str] = set()
 
     def eligible(scored: ScoredNode) -> bool:
@@ -138,6 +141,7 @@ def search_knowledge(
                 )
             )
         fts_list = rank_lexical(engine, [s for s in fts_list if eligible(s)], req.query, text_properties)
+        trace.lap("lexical")
         if config.embedder is None:
             vector_status = "off"
         else:
@@ -172,8 +176,10 @@ def search_knowledge(
     ordered = sorted(counts.items(), key=lambda item: (item[1] != 0, -item[1], item[0]))
     label_hits = dict(ordered[:LABEL_HITS_LIMIT])
     label_hits_omitted = len(ordered) - len(label_hits)
+    trace.lap("vector")
     fused = _promote_exact_identifiers(_rrf_fuse({"fts": fts_list, "vector": vec_list}), req.query)
     seeds = _diversify(fused, top_k, config.search_label_cap)
+    trace.lap("fusion")
     if req.evidence == "current" and req.query.strip():
         # The SQL lifecycle predicate removes hidden rows before the
         # Python-side exclusion count ever sees them, so any reply — even one
@@ -197,6 +203,7 @@ def search_knowledge(
         excluded=excluded if req.evidence == "current" else None, now=now,
     )
     subgraph = merge_subgraphs(Subgraph(nodes=[s.node for s in seeds]), expanded)
+    trace.lap("expansion")
     # Ordinary reads carry the guard token, so correction needs no Cypher detour.
     response = pack_search_response(
         _with_source_changes(_with_revisions(subgraph)),
@@ -221,6 +228,23 @@ def search_knowledge(
             cosine[scored.node.id] = max(scored.score, cosine.get(scored.node.id, -1.0))
         response.similarity = {s.node.id: round(cosine[s.node.id], 4) for s in response.seeds if s.node.id in cosine}
         response.similarity_model = config.embedder.model if config.embedder and vector_status is None else None
+    if trace.enabled:
+        trace.lap("packing")
+        trace.scored("fts", fts_list)
+        trace.scored("vector", vec_list)
+        trace.scored("fused", fused)
+        trace.scored("seeds", seeds)
+        trace.set("label_cap", config.search_label_cap)
+        trace.ids("excluded", excluded)
+        trace.set("expansion", {"nodes": len(expanded.nodes), "edges": [[e.source, e.type, e.target] for e in expanded.edges][:256],
+                                "edges_total": len(expanded.edges), "limited": expansion_limited})
+        seed_ids = [s.node.id for s in seeds]
+        trace.ids("prepack", [n.id for n in subgraph.nodes], first=seed_ids)
+        trace.ids("packed", [n.id for n in response.subgraph.nodes], first=[i for i in seed_ids if i in
+                                                                             {n.id for n in response.subgraph.nodes}])
+        trace.set("truncated", response.truncated)
+        trace.set("response_token_estimate", response.response_token_estimate)
+    trace.finish()
     return response
 
 
