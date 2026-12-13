@@ -835,6 +835,11 @@ def _startable(config: GragConfig) -> bool:
     return not config.server_url and config.db_path is not None and Path(config.db_path).expanduser().exists()
 
 
+# Same bootstrap as hook_lite.py: the owner starts from a hook in the user's
+# project, so the current directory must not shadow grag's imports.
+CLI_BOOTSTRAP = "import sys; sys.path[:] = [p for p in sys.path if p]; from grag.cli import main; sys.exit(main(sys.argv[1:]))"
+
+
 def _start_owner(config: GragConfig, cooldown: float = 60.0) -> None:
     """Launch the graph owner in the background, at most once a minute per database.
 
@@ -852,7 +857,7 @@ def _start_owner(config: GragConfig, cooldown: float = 60.0) -> None:
     import subprocess
 
     subprocess.Popen(  # noqa: S603 - fixed interpreter and grag's own CLI
-        [sys.executable, "-c", "import sys; from grag.cli import main; sys.exit(main(sys.argv[1:]))",
+        [sys.executable, "-c", CLI_BOOTSTRAP,
          "--db", str(db), "start"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
