@@ -343,6 +343,16 @@ delivered as a seed or neighbor. Document citations cannot satisfy code gold.
 Seed labels and mention-link inventories help investigate displacement and missing
 connections; a packed mention edge alone does not establish causal improvement.
 
+Each row also records `diagnosis` and `code_diagnosis`: the first stage that lost
+every target (`missing_candidate`, `lifecycle_suppressed`, `label_cap`,
+`displaced_by_docs`, `poor_ordering`, `truncation`, or `delivered`). They come
+from the opt-in trace in `grag.retrieval.trace`, which records node IDs, labels,
+scores, ranks and per-stage latency, never query text or node bodies, and never
+changes a reply. Outside the harness, set `GRAG_RETRIEVAL_TRACE=/path/trace.jsonl`
+to append one line per search. Compare two reports case by case with
+`python tests/retrieval_diff.py before.json after.json`; it refuses reports built
+from different corpora, judgments, code gold, surfaces or case matrices.
+
 `--surface mcp --check-baseline` gates the MCP text packing separately against
 `tests/fixtures/retrieval_mcp_baseline.json`. MCP replies carry only the text an
 agent receives, so their delivered citations differ from REST. That gate also
