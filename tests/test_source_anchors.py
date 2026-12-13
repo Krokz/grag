@@ -145,3 +145,104 @@ def test_adopting_an_existing_record_without_a_claim_change_sets_no_anchor(engin
     _save(engine, "usage", "Input counts all three cache buckets.", str(cited),
           expected_revision=content_revision(row), evidence=EvidenceUpdate())
     assert engine.execute("MATCH (n:Decision {id:'usage'}) RETURN n._source_files").rows[0][0] is None
+
+
+def _age(path, seconds=60):
+    earlier = path.stat().st_mtime_ns - seconds * 1_000_000_000
+    os.utime(path, ns=(earlier, earlier))
+    return path.stat()
+
+
+def _restore(path, before):
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+
+def test_settled_file_rewritten_with_restored_mtime_after_a_warm_read(tmp_path):
+    """Regression: a digest cached by (path, size, mtime) hid same-size edits that
+    kept the mtime, once the file had been quiet for a few seconds."""
+    cited = tmp_path / "policy.txt"
+    cited.write_text("retry=2", encoding="utf-8")
+    before = _age(cited)
+    encoded = anchor_sources(str(cited), [str(tmp_path)])
+    assert changed_sources(encoded) == []  # warm any cache
+    cited.write_text("retry=5", encoding="utf-8")
+    _restore(cited, before)
+    assert changed_sources(encoded) == [str(cited)]
+
+
+def test_settled_rewrite_is_reported_by_search_and_context_in_one_engine(engine, tmp_path):
+    _setup(engine)
+    cited = tmp_path / "policy.txt"
+    cited.write_text("retry=2", encoding="utf-8")
+    before = _age(cited)
+    _save(engine, "usage", "Retry the cache buckets twice.", str(cited),
+          expected_revision="absent", evidence=EvidenceUpdate())
+
+    def flags():
+        ctx = get_context(engine, engine.config, ContextRequest(node_ids=["Decision:usage"], hops=0))
+        return (_search(engine).seeds[0].node.properties.get("_source_changed"),
+                ctx.subgraph.nodes[0].properties.get("_source_changed"))
+
+    assert flags() == (None, None)
+    revision = _search(engine).seeds[0].node.properties["_revision"]
+    cited.write_text("retry=5", encoding="utf-8")
+    _restore(cited, before)
+    assert flags() == ([str(cited)], [str(cited)])
+    # The derived qualifier never enters the guard token.
+    assert _search(engine).seeds[0].node.properties["_revision"] == revision
+
+
+def test_replaced_file_and_directory_are_reported(tmp_path):
+    cited = tmp_path / "policy.txt"
+    cited.write_text("retry=2", encoding="utf-8")
+    before = _age(cited)
+    encoded = anchor_sources(str(cited), [str(tmp_path)])
+    replacement = tmp_path / "new.txt"
+    replacement.write_text("retry=7", encoding="utf-8")
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(replacement, cited)
+    assert changed_sources(encoded) == [str(cited)]
+    cited.write_text("retry=2", encoding="utf-8")  # reverting the content clears the report
+    assert changed_sources(encoded) == []
+    cited.unlink()
+    cited.mkdir()
+    assert changed_sources(encoded) == [f"{cited} (missing)"]
+
+
+def test_files_over_the_size_limit_are_not_anchored(tmp_path, monkeypatch):
+    from grag.core import source_anchors
+    monkeypatch.setattr(source_anchors, "MAX_FILE_BYTES", 8)
+    small, large = tmp_path / "a.txt", tmp_path / "b.txt"
+    small.write_text("12345678")
+    large.write_text("123456789")
+    anchors = json.loads(anchor_sources(f"{small} {large}", [str(tmp_path)]))
+    assert [a[0] for a in anchors] == [str(small)]
+    small.write_text("123456789")  # growing past the limit reads as missing, as before
+    assert changed_sources(json.dumps(anchors)) == [f"{small} (missing)"]
+
+
+def test_many_records_citing_one_file_hash_it_once_per_read(engine, tmp_path, monkeypatch):
+    from pathlib import Path
+    _setup(engine)
+    cited = tmp_path / "shared.py"
+    cited.write_text("v1\n")
+    for i in range(5):
+        _save(engine, f"usage{i}", f"Cache buckets rule {i}.", f"{cited}:{i + 1}",
+              expected_revision="absent", evidence=EvidenceUpdate())
+    reads: list[str] = []
+    original = Path.read_bytes
+
+    def counting(self):
+        reads.append(str(self))
+        return original(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting)
+    first = _search(engine)
+    assert len(first.seeds) == 5
+    assert reads.count(str(cited.resolve())) == 1
+    cited.write_text("v2\n")
+    second = _search(engine)
+    assert reads.count(str(cited.resolve())) == 2  # rehashed on the next request, once
+    assert all(s.node.properties["_source_changed"] == [f"{cited}"] for s in second.seeds)
