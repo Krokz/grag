@@ -126,6 +126,11 @@ def evaluate(source: Path, *, budgets=(2000, 4000), hops=(0, 1)) -> dict:
         try:
             with patch("grag.ingest.code._repo_id", lambda root: identity):
                 service.ingest_code(CodeIngestRequest(paths=[str(staged)]))
+            # Replies print creation times, and one that falls on a whole second prints
+            # without its fraction: a shorter reply, so a token difference between runs.
+            for label in ("Repo", "Module", "Class", "Function"):
+                service.engine.execute_write(
+                    f"MATCH (n:{label}) SET n._created_at = timestamp('2026-01-01 00:00:00.123')")
             for name, question in QUESTIONS.items():
                 for mode in MODES:
                     for hop in hops:
