@@ -253,6 +253,29 @@ def test_diversity_has_no_duplicates_and_backfills_available_slots(cap):
     assert len(_diversify(hits[:3], 8, cap)) == 3
 
 
+def _named(key, name, label="Function"):
+    return ScoredNode(node=NodeRecord(id=f"{label}:{key}", label=label, properties={"name": name}), score=1, match="fts")
+
+
+def test_diversity_keeps_every_definition_of_a_named_identifier():
+    # Four functions share the name; the cap of 2 must not hide the last two.
+    hits = [*(_named(str(i), "resolve_command") for i in range(4)),
+            _named("m", "core", "Module"), _named("c", "Group", "Class")]
+    assert [s.node.id for s in _diversify(hits, 5, 2, {"resolve_command"})] == [
+        "Function:0", "Function:1", "Function:2", "Function:3", "Module:m"]
+    assert [s.node.id for s in _diversify(hits, 5, 2)] == [
+        "Function:0", "Function:1", "Module:m", "Class:c", "Function:2"]
+
+
+@pytest.mark.parametrize("top_k", [1, 4, 5, 8])
+def test_a_common_exact_name_leaves_room_for_other_labels(top_k):
+    hits = [*(_named(str(i), "__init__") for i in range(20)),
+            *(_named(f"m{i}", "core", "Module") for i in range(2))]
+    chosen = _diversify(hits, top_k, 2, {"__init__"})
+    assert len(chosen) == len({s.node.id for s in chosen}) == top_k
+    assert sum(s.node.label == "Module" for s in chosen) == min(2, top_k // 4)
+
+
 @pytest.mark.parametrize("codec", ["fp32", "int8", "binary", "polar"])
 def test_hybrid_label_permutations_and_duplicate_filters(
     ranked_engine, monkeypatch, codec

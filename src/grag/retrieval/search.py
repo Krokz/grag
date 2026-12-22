@@ -14,6 +14,7 @@ import logging
 import math
 import re
 import weakref
+from collections.abc import Collection
 from typing import Any, Literal
 
 from grag.config import GragConfig
@@ -178,7 +179,7 @@ def search_knowledge(
     label_hits_omitted = len(ordered) - len(label_hits)
     trace.lap("vector")
     fused = _promote_exact_identifiers(_rrf_fuse({"fts": fts_list, "vector": vec_list}), req.query)
-    seeds = _diversify(fused, top_k, config.search_label_cap)
+    seeds = _diversify(fused, top_k, config.search_label_cap, identifier_tokens(req.query))
     trace.lap("fusion")
     if req.evidence == "current" and req.query.strip():
         # The SQL lifecycle predicate removes hidden rows before the
@@ -384,22 +385,32 @@ def _rrf_fuse(lists: dict[str, list[ScoredNode]]) -> list[ScoredNode]:
     return fused
 
 
-def _diversify(fused: list[ScoredNode], top_k: int, cap: int) -> list[ScoredNode]:
+def _diversify(
+    fused: list[ScoredNode], top_k: int, cap: int, exact_names: Collection[str] = (),
+) -> list[ScoredNode]:
     """Cap how many fused top_k seeds one label may occupy. A label over the cap
     defers its extra seeds to a hold pool; after the main pass each label takes
     its best remaining held seeds (rank order) until top_k is filled. This keeps
     a large table (e.g. code Functions) from crowding out every other label
-    while never dropping it entirely. cap <= 0 disables (pure RRF order)."""
+    while never dropping it entirely. cap <= 0 disables (pure RRF order).
+
+    Nodes named exactly like an identifier in the query (``exact_names``) may exceed
+    the cap: several definitions can share a name, and dropping one hides the
+    definition that was asked for. Past the cap they fill at most three quarters
+    of top_k (rounded up), so a very common name still leaves room for other labels."""
     if cap <= 0:
         return fused[:top_k]
     held: list[ScoredNode] = []
     chosen: list[ScoredNode] = []
     counts: dict[str, int] = {}
+    exact_room = -(-3 * top_k // 4)
     for s in fused:
         label = s.node.label
         if len(chosen) >= top_k:
             break
-        if counts.get(label, 0) < cap:
+        name = s.node.properties.get("name")
+        exact = isinstance(name, str) and name in exact_names and len(chosen) < exact_room
+        if exact or counts.get(label, 0) < cap:
             chosen.append(s)
             counts[label] = counts.get(label, 0) + 1
         else:
