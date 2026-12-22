@@ -304,7 +304,8 @@ def evaluate(corpus: Path, directory: Path, *, budgets=(2000, 4000), hops=(0, 1)
                         candidates = ranking.call_args.args[1]
                         # With embeddings this is the fused, not lexical, rank.
                         ranked = diversity.call_args.args[0]
-                        selected = search._diversify(ranked, 8, service.config.search_label_cap)
+                        selected = search._diversify(ranked, 8, service.config.search_label_cap,
+                                                     search.identifier_tokens(case["query"]))
                         seen_nodes = {s.node.id: s.node for s in [*candidates, *ranked]}
                         seen_nodes.update({n.id: n for n in packing.call_args.args[0].nodes})
                         trace = traces[0] if traces else None
