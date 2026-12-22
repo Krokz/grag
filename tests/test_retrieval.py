@@ -639,7 +639,7 @@ def test_exact_promotion_changes_ordering_before_diversity_and_packing(docs_engi
     docs_engine.execute_write("CREATE (n:Fn {id: 'target', name: 'build_graph_index', text: 'nothing here'})")
     req = SearchRequest(query="build graph index relationships build_graph_index", hops=0, top_k=4)
     promoted = search_knowledge(docs_engine, docs_engine.config, req)
-    monkeypatch.setattr(search_module, "_promote_exact_identifiers", lambda fused, query: fused)
+    monkeypatch.setattr(search_module, "identifier_tokens", lambda query: set())
     plain = search_knowledge(docs_engine, docs_engine.config, req)
     # Same query, same candidates: lexical order leaves the exact name out of the top seeds;
     # promotion makes it the first seed, ahead of diversity and packing.
