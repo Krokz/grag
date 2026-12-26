@@ -57,7 +57,7 @@ command after an upgrade only when the stored receipt and history prove both
 encodings wrote the same values; otherwise the retry is refused with
 `operation_id_conflict`, nothing is written, and the stored receipt is never
 changed. To reconcile a refusal, check whether the earlier write landed with
-`grag inspect Label:key --history`, then use a new `--operation-id` for any
+`grag context Label:key --history`, then use a new `--operation-id` for any
 further change.
 
 | Earlier receipt (unprefixed) | Retried by this version | Result |
