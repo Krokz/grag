@@ -157,7 +157,7 @@ when someone else changed the record first. Choose per write:
 | Replace, keep the old value | `--overwrite --reason TEXT` | yes | only edits made between its read and write |
 | Legacy `remember --id` | none | no | no; warns when it replaced an existing record |
 
-**Migration (unreleased):** a plain `remember --id` that replaces an existing
+**Migration (0.14.0):** a plain `remember --id` that replaces an existing
 record still succeeds and returns the same JSON, plus one entry in `warnings`.
 Scripts that replace on purpose should add `--overwrite`; scripts that only
 create should add `--create-only`. A future release may make the unguarded
