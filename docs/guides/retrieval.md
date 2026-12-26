@@ -92,7 +92,8 @@ that identifier to the front of the fused candidate list before diversity and
 packing, keeping their fused order among themselves. Only the first 64 fused
 candidates are inspected; capitalized ordinary words never count; and promotion
 does not guarantee delivery within the budget. Several nodes with the same name
-are all promoted in fused order.
+are all promoted in fused order, and may exceed `GRAG_SEARCH_LABEL_CAP` up to three
+quarters of `top_k`, so one definition does not hide another.
 
 `search_knowledge` also reports `label_hits`: distinct eligible candidate nodes per
 label before fusion, for at most eight labels. Requested labels are listed with
