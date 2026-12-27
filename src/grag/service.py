@@ -100,12 +100,16 @@ def _operation(fn: Callable[Concatenate[GragService, _P], _R]) -> Callable[Conca
             return result
     return wrapped
 
-# Write keywords rejected on the read-only cypher_query path. Guardrail, not a
-# security boundary — the LLM contract steers writes to the upsert tools.
-# Matching runs on the statement with string literals and comments blanked
-# out, so a read like WHERE n.title = 'Set Theory' doesn't trip it.
+# Write keywords rejected on the read-only cypher_query path, for a clear error
+# before the engine is involved. Engine.execute(read_only=True) backs it up: one
+# statement, in a read-only transaction, so LadybugDB refuses graph and schema
+# writes itself. That transaction does not cover files: COPY ... TO and LOAD FROM
+# are kept out by this check alone.
+# Matching runs on the statement with string literals, backtick-quoted names and
+# comments blanked out, so a read like WHERE n.title = 'Set Theory' doesn't trip
+# it, and a quote inside a quoted name cannot hide the text after it.
 _LITERALS = re.compile(
-    r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|//[^\n]*|/\*.*?\*/", re.DOTALL
+    r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`|//[^\n]*|/\*.*?\*/", re.DOTALL
 )
 _WRITE_PATTERN = re.compile(
     r"\b(CREATE|MERGE|DELETE|DETACH|SET|DROP|ALTER|COPY|INSTALL|LOAD|UNINSTALL|BEGIN|COMMIT|ROLLBACK|CHECKPOINT)\b",
@@ -392,7 +396,7 @@ class GragService:
         # few internal rows can consume result budget — truncated stays the
         # signal that more rows exist.
         result = drop_internal_rows(
-            self.engine.execute(_with_limit(req.cypher, limit + 1), max_rows=limit + 1)
+            self.engine.execute(_with_limit(req.cypher, limit + 1), max_rows=limit + 1, read_only=True)
         )
         truncated = len(result.rows) > limit
         rows = result.rows[:limit]

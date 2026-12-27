@@ -84,7 +84,7 @@ def _pr20_tracked(run, text="second", *extra):
 def _conflict(run, *args):
     error = run(*args, success=False)
     assert "already used with a different request" in error.err, error.err
-    assert "grag inspect" in error.err and "new operation_id" in error.err
+    assert "grag context <id> --history" in error.err and "new operation_id" in error.err
     return error
 
 

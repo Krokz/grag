@@ -215,7 +215,7 @@ def split_receipt_digest(stored: str) -> tuple[str, str]:
 RECONCILE_HINT = (
     "Retry an ambiguous result with exactly the original request and operation_id. "
     "If the original cannot be reproduced (for example, another grag version sent it), "
-    "check whether that write landed with 'grag inspect <id> --history' "
+    "check whether that write landed with 'grag context <id> --history' "
     "(get_context with history=true), then use a new operation_id for any further change."
 )
 
