@@ -27,7 +27,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import ladybug as lb
 
@@ -37,6 +37,7 @@ from grag.core.errors import (
     CypherError,
     GragError,
     QueryInterruptedError,
+    ReadOnlyViolation,
     TransactionOutcomeUnknown,
 )
 from grag.core.ident import validate_identifier
@@ -493,9 +494,14 @@ class Engine:
     # -- execution -------------------------------------------------------------
 
     def execute(
-        self, cypher: str, params: dict[str, Any] | None = None, *, max_rows: int | None = None
+        self, cypher: str, params: dict[str, Any] | None = None, *, max_rows: int | None = None,
+        read_only: bool = False,
     ) -> EngineResult:
         """Run a read query on a pooled connection.
+
+        Pass ``read_only`` for caller-supplied Cypher: LadybugDB then refuses
+        writes itself (see _run_read_only). A pooled connection can otherwise
+        write, outside the write lock.
 
         LadybugDB/ladybug#877 showed re-executed parameterized reads (joins,
         ORDER BY, LIMIT/top-k — which covers QUERY_FTS_INDEX and
@@ -507,15 +513,75 @@ class Engine:
         prepared statements before each read. See tests/test_read_staleness.py.
         """
         if self._transaction_owner == threading.get_ident():
+            if read_only:
+                raise CypherError("Read-only queries cannot run inside a write transaction.")
             # Introspection and endpoint checks in a mutation must see the
             # transaction's own writes on the same connection.
             return self.execute_write(cypher, params)
         conn = self._borrow_reader()
+        reusable = True
         try:
             self._clear_prepared_cache(conn)
-            return self._run(conn, cypher, params, max_rows=max_rows)
+            if not read_only:
+                return self._run(conn, cypher, params, max_rows=max_rows)
+            try:
+                return self._run_read_only(conn, cypher, params, max_rows=max_rows)
+            finally:
+                reusable = self._end_read_only(conn)
         finally:
-            self._readers.put(conn)
+            if reusable:
+                self._readers.put(conn)
+            else:
+                self._discard_reader(conn)
+
+    # An unused parameter routes the text through LadybugDB's prepare step,
+    # which accepts exactly one statement. Without parameters the driver runs
+    # "a; b" as written, and a COMMIT in it would end the read-only transaction.
+    _SINGLE_STATEMENT: ClassVar[dict[str, Any]] = {"_grag_single_statement": True}
+
+    def _run_read_only(
+        self, conn: lb.Connection, cypher: str, params: dict[str, Any] | None, *, max_rows: int | None
+    ) -> EngineResult:
+        """Run one statement in a read-only transaction; the caller ends it."""
+        self._run(conn, "BEGIN TRANSACTION READ ONLY", None)
+        try:
+            return self._run(conn, cypher, {**(params or {}), **self._SINGLE_STATEMENT}, max_rows=max_rows)
+        except CypherError as exc:
+            if "write query inside a read-only transaction" in exc.message:
+                raise ReadOnlyViolation(
+                    "This query is read-only; LadybugDB refused a write.",
+                    hint="Use define_schema / upsert_nodes / upsert_edges for writes.",
+                ) from exc
+            raise
+
+    def _end_read_only(self, conn: lb.Connection) -> bool:
+        """Close a read-only transaction; False if the connection's state is unknown."""
+        try:
+            self._run(conn, "ROLLBACK", None)
+        except CypherError as exc:
+            # Some errors already ended the transaction in the engine.
+            if exc.message != "No active transaction for ROLLBACK.":
+                logger.warning("Discarding a read connection after a failed rollback: %s", exc.message)
+                return False
+        return True
+
+    def _discard_reader(self, conn: lb.Connection) -> None:
+        self._configured_timeouts.pop(conn, None)
+        self._prepared_catalog.pop(conn, None)
+        with suppress(Exception):
+            conn.close()
+        # Replace it: a caller may already be waiting on the pool's queue.
+        replacement = None
+        with suppress(Exception):
+            replacement = lb.Connection(self._db)
+            self._set_timeout(replacement, 0)
+            if self.plan_cache_safe:
+                self._configure_plan_cache(replacement)
+        if replacement is not None:
+            self._readers.put(replacement)
+        else:
+            with self._readers_lock:
+                self._readers_created -= 1
 
     def iter_rows(self, cypher: str) -> Generator[dict[str, Any], None, None]:
         """Stream a trusted bulk-transfer query without a Python table-sized list.

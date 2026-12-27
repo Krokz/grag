@@ -5,7 +5,7 @@ documents and authored knowledge, then returns relevant records and connections
 with citations. The harness decides what to ask, what to remember and how to
 answer the user. grag does not run an LLM or autonomously create a project ontology.
 
-This describes grag 0.13.0, including the optional memory preset, source-change flags on tracked memory and search scope signals.
+This describes grag 0.14.0, including the LadybugDB 0.22.3 storage upgrade, idle WAL checkpoints and compact neighbor citations.
 The usual setup is **one database per checkout, one owning process, and any number
 of clients using that process**. BM25 works without an embedding model.
 
