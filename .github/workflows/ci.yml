@@ -149,19 +149,26 @@ jobs:
         if: runner.os == 'Linux' && matrix.python-version == '3.14'
         run: python tests/retrieval_judging.py --output retrieval-quality.json --check-baseline
 
+      - name: Gate MCP-packed retrieval cases against the pinned corpus
+        if: runner.os == 'Linux' && matrix.python-version == '3.14'
+        run: python tests/retrieval_judging.py --surface mcp --output retrieval-quality-mcp.json --check-baseline
+
       - name: Keep retrieval quality evidence
         if: always() && runner.os == 'Linux' && matrix.python-version == '3.14'
         uses: actions/upload-artifact@v7
         with:
           name: retrieval-quality
-          path: retrieval-quality.json
+          path: |
+            retrieval-quality.json
+            retrieval-quality-mcp.json
 
       - name: Code navigation regressions
-        # Exercise optional Go/Java/C# parsers on every OS/Python runner instead of
-        # silently skipping it in the base development install.
+        # Exercise the optional parsers, as the code extra resolves them today, on
+        # every OS/Python runner: the base development install skips these tests, so
+        # a grammar release that changes its syntax tree would go unnoticed.
         run: |
-          python -m pip install "tree-sitter>=0.23" tree-sitter-go tree-sitter-c-sharp "tree-sitter-language-pack>=1.16.2,<2"
-          python -m pytest -q tests/test_ingest_code_go.py tests/test_ingest_code_python.py tests/test_ingest_code_identity.py
+          python -m pip install -e ".[dev,code]"
+          python -m pytest -q tests/test_ingest_code_go.py tests/test_ingest_code_python.py tests/test_ingest_code_identity.py tests/test_ingest_code_polyglot.py
 
   lint:
     name: ruff + mypy

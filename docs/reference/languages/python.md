@@ -17,7 +17,13 @@ roots when the path is unambiguous; relative imports remain within their root.
 
 `CALLS`/`INHERITS` target known lexical or imported declarations. Direct method
 receiver calls identify the method's declaration in that class; they do not
-predict subclass dispatch. Writes conservatively invalidate bindings across the
+predict subclass dispatch. A getter decorated only with the builtin `@property`
+binds its receiver like an ordinary method, so `self.raise_for_status()` inside
+`Response.ok` resolves; this is skipped when anything in the module can rebind
+the name `property` (assignment, import, definition or wildcard import). The
+property itself is not a callable target, stacked decorators stay opaque, and a
+getter with a setter or deleter shares one duplicate identity, so neither body's
+calls are attributed. Writes conservatively invalidate bindings across the
 scope. Arbitrary decorators, lambda bodies, definition-expression calls
 (defaults/annotations/decorators), dynamic expressions and runtime monkey patching
 are outside the supported analysis. Wildcard imports and `exec`/`eval` prevent

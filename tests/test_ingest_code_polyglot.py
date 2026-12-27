@@ -184,7 +184,9 @@ namespace MyApp.Models;
 /// A widget.
 public class Widget
 {
+    /// <summary>
     /// Run it.
+    /// </summary>
     public void Run() {}
 }
 
@@ -253,6 +255,8 @@ def test_ingest_csharp(engine, tmp_path):
     ).rows[0]
     assert row[0] == "public class Widget"
     assert row[1] == "A widget."
+    rows = engine.execute("MATCH (f:Function {name: 'Run'}) RETURN f.docstring").rows
+    assert rows == [["Run it."]]
 
     # `using MyApp.Models;` resolves to the file declaring that namespace
     assert _edge_pairs(engine, "IMPORTS") == {(greeter, widget)}

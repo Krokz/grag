@@ -14,6 +14,7 @@ import logging
 import math
 import re
 import weakref
+from collections.abc import Collection
 from typing import Any, Literal
 
 from grag.config import GragConfig
@@ -21,6 +22,7 @@ from grag.core.engine import Engine, extract_subgraph, node_record_from_value
 from grag.core.errors import GragError, ResourceLimitError
 from grag.core.evidence import current_predicate, exclusion_reason
 from grag.core.limits import MAX_EXPANSION_PATHS, bounded_work, candidate_quota
+from grag.core.serialize import uses_config_estimator
 from grag.core.types import (
     FreshnessReport,
     ScoredNode,
@@ -37,6 +39,7 @@ from grag.retrieval.packing import (
     pack_search_response,
     retrieval_budget,
 )
+from grag.retrieval.trace import Recorder
 from grag.retrieval.vectors import (
     _ensure_extension,
     _ident,
@@ -87,6 +90,7 @@ def _promote_exact_identifiers(fused: list[ScoredNode], query: str) -> list[Scor
     return [*exact, *rest, *tail]
 
 
+@uses_config_estimator
 @bounded_work
 def search_knowledge(
     engine: Engine,
@@ -99,6 +103,8 @@ def search_knowledge(
 ) -> SearchResponse:
     top_k = max(1, req.top_k)
     now = dt.datetime.now(dt.timezone.utc)
+    trace = Recorder(req.query, top_k=top_k, hops=req.hops, token_budget=req.token_budget,
+                     labels=req.labels, evidence=req.evidence, surface=surface)
     excluded: set[str] = set()
 
     def eligible(scored: ScoredNode) -> bool:
@@ -136,6 +142,7 @@ def search_knowledge(
                 )
             )
         fts_list = rank_lexical(engine, [s for s in fts_list if eligible(s)], req.query, text_properties)
+        trace.lap("lexical")
         if config.embedder is None:
             vector_status = "off"
         else:
@@ -170,8 +177,10 @@ def search_knowledge(
     ordered = sorted(counts.items(), key=lambda item: (item[1] != 0, -item[1], item[0]))
     label_hits = dict(ordered[:LABEL_HITS_LIMIT])
     label_hits_omitted = len(ordered) - len(label_hits)
+    trace.lap("vector")
     fused = _promote_exact_identifiers(_rrf_fuse({"fts": fts_list, "vector": vec_list}), req.query)
-    seeds = _diversify(fused, top_k, config.search_label_cap)
+    seeds = _diversify(fused, top_k, config.search_label_cap, identifier_tokens(req.query))
+    trace.lap("fusion")
     if req.evidence == "current" and req.query.strip():
         # The SQL lifecycle predicate removes hidden rows before the
         # Python-side exclusion count ever sees them, so any reply — even one
@@ -195,8 +204,9 @@ def search_knowledge(
         excluded=excluded if req.evidence == "current" else None, now=now,
     )
     subgraph = merge_subgraphs(Subgraph(nodes=[s.node for s in seeds]), expanded)
+    trace.lap("expansion")
     # Ordinary reads carry the guard token, so correction needs no Cypher detour.
-    return pack_search_response(
+    response = pack_search_response(
         _with_source_changes(_with_revisions(subgraph)),
         seeds,
         budget,
@@ -213,6 +223,24 @@ def search_knowledge(
         unknown_labels=unknown_labels,
         surface=surface,
     )
+    if trace.enabled:
+        trace.lap("packing")
+        trace.scored("fts", fts_list)
+        trace.scored("vector", vec_list)
+        trace.scored("fused", fused)
+        trace.scored("seeds", seeds)
+        trace.set("label_cap", config.search_label_cap)
+        trace.ids("excluded", excluded)
+        trace.set("expansion", {"nodes": len(expanded.nodes), "edges": [[e.source, e.type, e.target] for e in expanded.edges][:256],
+                                "edges_total": len(expanded.edges), "limited": expansion_limited})
+        seed_ids = [s.node.id for s in seeds]
+        trace.ids("prepack", [n.id for n in subgraph.nodes], first=seed_ids)
+        trace.ids("packed", [n.id for n in response.subgraph.nodes], first=[i for i in seed_ids if i in
+                                                                             {n.id for n in response.subgraph.nodes}])
+        trace.set("truncated", response.truncated)
+        trace.set("response_token_estimate", response.response_token_estimate)
+    trace.finish()
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -357,22 +385,32 @@ def _rrf_fuse(lists: dict[str, list[ScoredNode]]) -> list[ScoredNode]:
     return fused
 
 
-def _diversify(fused: list[ScoredNode], top_k: int, cap: int) -> list[ScoredNode]:
+def _diversify(
+    fused: list[ScoredNode], top_k: int, cap: int, exact_names: Collection[str] = (),
+) -> list[ScoredNode]:
     """Cap how many fused top_k seeds one label may occupy. A label over the cap
     defers its extra seeds to a hold pool; after the main pass each label takes
     its best remaining held seeds (rank order) until top_k is filled. This keeps
     a large table (e.g. code Functions) from crowding out every other label
-    while never dropping it entirely. cap <= 0 disables (pure RRF order)."""
+    while never dropping it entirely. cap <= 0 disables (pure RRF order).
+
+    Nodes named exactly like an identifier in the query (``exact_names``) may exceed
+    the cap: several definitions can share a name, and dropping one hides the
+    definition that was asked for. Past the cap they fill at most three quarters
+    of top_k (rounded up), so a very common name still leaves room for other labels."""
     if cap <= 0:
         return fused[:top_k]
     held: list[ScoredNode] = []
     chosen: list[ScoredNode] = []
     counts: dict[str, int] = {}
+    exact_room = -(-3 * top_k // 4)
     for s in fused:
         label = s.node.label
         if len(chosen) >= top_k:
             break
-        if counts.get(label, 0) < cap:
+        name = s.node.properties.get("name")
+        exact = isinstance(name, str) and name in exact_names and len(chosen) < exact_room
+        if exact or counts.get(label, 0) < cap:
             chosen.append(s)
             counts[label] = counts.get(label, 0) + 1
         else:

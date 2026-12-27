@@ -250,7 +250,8 @@ def _signature(node: Any, src: bytes) -> str:
 
 
 _XML_TAG = re.compile(r"</?[a-zA-Z][^>]*>")  # C# xmldoc <summary> etc.
-_COMMENT_TYPES = frozenset({"comment", "block_comment", "line_comment"})
+# documentation_comment: C# `///` blocks from tree-sitter-c-sharp 0.25.
+_COMMENT_TYPES = frozenset({"comment", "block_comment", "line_comment", "documentation_comment"})
 _ATTACHED_DOC_TYPES = frozenset({"line_outer_doc_comment", "block_outer_doc_comment"})
 
 
@@ -673,16 +674,19 @@ def _walk_csharp(
                 if body is not None:
                     visit_types(body.children, full)
 
-    # A file-scoped namespace applies to everything after it (the following
-    # declarations are its SIBLINGS, not children).
+    # A file-scoped namespace applies to everything after it. Up to
+    # tree-sitter-c-sharp 0.24 the following declarations are its siblings;
+    # from 0.25 they are its children.
     prefix = ""
+    nested: list[Any] = []
     for node in root.children:
         if node.type == "file_scoped_namespace_declaration":
             ns = name_of(node)
             if ns:
                 prefix = ns
                 parsed.aliases.append(ns)
-    visit_types(root.children, prefix)
+            nested.extend(node.named_children)
+    visit_types([*root.children, *nested], prefix)
 
     # using directives, whole-tree: `using Foo.Bar;` / `using static F.B;` /
     # aliases (`using X = Foo.Bar;` resolves to the right-hand name).

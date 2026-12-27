@@ -343,6 +343,50 @@ delivered as a seed or neighbor. Document citations cannot satisfy code gold.
 Seed labels and mention-link inventories help investigate displacement and missing
 connections; a packed mention edge alone does not establish causal improvement.
 
+Each row also records `diagnosis` and `code_diagnosis` (with `*_detail`): where
+every target was lost. The verdict checks the packed reply first and walks back:
+`packed` (in the reply; not proof an agent read or cited it), `truncation`,
+`label_cap`, `not_selected` (ranked below the seeds; tagged with the hypothesis
+`docs_ahead` when most results ahead of it are documents, which only a paired run
+can confirm), `lifecycle_suppressed`, `seed_selection` (never retrieved, but within
+the hops of a retrieved candidate that was not selected) or `missing_candidate`.
+Trace lists are bounded to 256 entries in pipeline order (seeds first) with full
+totals and completeness flags; when a verdict would rest on a sampled list that does
+not contain the target, it is `indeterminate`. Without the harness's reachability
+check, a never-retrieved target is `not_reached`. Push outcomes (`delivered`,
+`gate_abstention`, `already_delivered`) appear only when a hook attached its
+decision to the search trace (`record_push_outcome`); a search trace alone never
+claims delivery. The trace records node IDs, labels, scores, ranks and per-stage
+latency, never query text or node bodies, and never changes a reply. Outside the
+harness, set `GRAG_RETRIEVAL_TRACE=/path/trace.jsonl` to append one line per search
+(push outcomes are separate lines with the same `trace_id`). Compare two reports
+case by case with `python tests/retrieval_diff.py before.json after.json`; it
+refuses reports built from different corpora, judgments, code gold, surfaces or
+case matrices, and lists a metric present in only one report instead of counting it
+(exit status 2 unless `--allow-absent`).
+
+`--surface mcp --check-baseline` gates the MCP text packing separately against
+`tests/fixtures/retrieval_mcp_baseline.json`. MCP replies carry only the text an
+agent receives, so their delivered citations differ from REST. That gate also
+records `prepack_hit` per case, whether a code target reached the retrieved graph
+before packing, so a lost neighbor is caught even where delivery already failed.
+Refresh either baseline only with `--write-baseline` in a separate, reviewed run.
+
+A second, opt-in corpus checks the same idea outside grag's own sources:
+`python tests/external_requests_eval.py <requests>/src/requests --output out.json`
+uses a local Requests v2.32.5 checkout or sdist (no download) and reports symbol
+lookups (`exact`), behavior questions (`question`) and Function-filtered questions
+per hop and budget. `--compare earlier.json` lists per-case gains and losses and
+fails on a loss, a missing or a duplicate row. Ordinary `pytest` never runs it. Each
+run copies the sources (hashes checked) into its own new temporary folder at a path
+of exactly 96 characters and removes only that folder, so parallel runs never share
+files. The fixture gets one logical repository key (production `<name>-<64 hex>` form,
+hashed from the version and source hashes, not the temporary path), so reports are
+identical from any checkout location or temporary root. Reports record that identity,
+the installed grag and the case settings; `--compare` refuses reports that differ in
+any of them. A run killed with SIGKILL leaves its own `grag-requests-*` folder behind;
+no other run touches it.
+
 Use `--hops 0 1 2` for an additional expansion diagnostic: a chunk can need two
 hops through its section to reach a mentioned function. This produces a different
 case matrix, so compare it separately from the default 0/1-hop CI baseline.

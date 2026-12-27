@@ -11,6 +11,7 @@ from grag.core.engine import Engine, node_record_from_value
 from grag.core.errors import NotFoundError, SchemaError
 from grag.core.evidence import exclusion_reason, read_history, read_revision
 from grag.core.limits import bounded_work
+from grag.core.serialize import uses_config_estimator
 from grag.core.types import (
     ContextRequest,
     ContextResponse,
@@ -114,6 +115,7 @@ def _resolve_bare_key(
     return None
 
 
+@uses_config_estimator
 @bounded_work
 def get_context(
     engine: Engine, config: GragConfig, req: ContextRequest, *, freshness: FreshnessReport | None = None,

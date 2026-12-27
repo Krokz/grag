@@ -106,11 +106,39 @@ def _expression(node: ast.AST) -> tuple[str, ...]:
     return ()
 
 
+def _rebinds(tree: ast.Module, name: str) -> bool:
+    """Whether anything in the module could bind ``name`` (conservative)."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load):
+            return True
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
+            return True
+        if isinstance(node, ast.arg) and node.arg == name:
+            return True
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+            alias.name == "*" or (alias.asname or alias.name.split(".")[0]) == name for alias in node.names
+        ):
+            return True
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return True
+        if isinstance(node, ast.ExceptHandler) and node.name == name:
+            return True
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name:
+            return True
+        if isinstance(node, ast.MatchMapping) and node.rest == name:
+            return True
+    return False
+
+
 def analyze(tree: ast.Module, symbols: dict[int, tuple[str, str]], path: str) -> Unit:
     unit = Unit(path)
     directed_writes: list[tuple[Scope, str]] = []
     receiver_writes: list[tuple[Scope, tuple[str, ...]]] = []
     duplicates = Counter(key for _, key in symbols.values())
+    # Builtin @property getters/setters run with the instance as their first
+    # argument, like ordinary methods. Trust the decorator only when nothing in
+    # the module can rebind the name "property".
+    builtin_property = not _rebinds(tree, "property")
 
     def declare(scope: Scope, name: str, binding: Binding | None = None) -> None:
         if name in scope.globals or name in scope.nonlocals:
@@ -137,6 +165,16 @@ def analyze(tree: ast.Module, symbols: dict[int, tuple[str, str]], path: str) ->
             decorators = {_expression(d) for d in node.decorator_list}
             transparent = {("staticmethod",), ("classmethod",)}
             binding = Binding(*symbol) if symbol and decorators <= transparent else None
+            # A builtin @property getter keeps its name a property, never a
+            # callable binding, but its body's receiver is still the instance.
+            # Setters/deleters reuse the getter's name, so their duplicate
+            # identity already leaves their calls unattributed.
+            accessor = (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and scope.kind == "class"
+                and builtin_property
+                and [_expression(d) for d in node.decorator_list] == [("property",)]
+            )
             declare(scope, node.name, binding)
             unit.omissions["decorators_not_evaluated"] += len(node.decorator_list)
             expressions: list[ast.AST] = list(node.decorator_list)
@@ -186,7 +224,7 @@ def analyze(tree: ast.Module, symbols: dict[int, tuple[str, str]], path: str) ->
                         and positional
                         and arg is positional[0]
                         and ("staticmethod",) not in decorators
-                        and decorators <= transparent
+                        and (decorators <= transparent or accessor)
                     ):
                         receiver = Binding("receiver", scope.class_key)
                     inner.declare(arg.arg, receiver)
